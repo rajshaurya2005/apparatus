@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "plugins": {
+    "extensions.mcp": {
+      "origin": "starter",
+      "path": "plugins/extensions/mcp.py",
+      "deps": [
+        "mcp>=1.0"
+      ]
+    },
+    "extensions.skills": {
+      "origin": "starter",
+      "path": "plugins/extensions/skills.py",
+      "deps": []
+    },
+    "hooks.logger": {
+      "origin": "starter",
+      "path": "plugins/hooks/logger.py",
+      "deps": []
+    },
+    "providers.anthropic": {
+      "origin": "starter",
+      "path": "plugins/providers/anthropic.py",
+      "deps": [
+        "anthropic>=0.40"
+      ]
+    },
+    "providers.google": {
+      "origin": "starter",
+      "path": "plugins/providers/google.py",
+      "deps": [
+        "google-genai>=1.0"
+      ]
+    },
+    "providers.openai_compat": {
+      "origin": "starter",
+      "path": "plugins/providers/openai_compat.py",
+      "deps": [
+        "httpx>=0.27"
+      ]
+    },
+    "stores.jsonl": {
+      "origin": "starter",
+      "path": "plugins/stores/jsonl.py",
+      "deps": []
+    },
+    "tools.edit": {
+      "origin": "starter",
+      "path": "plugins/tools/edit.py",
+      "deps": []
+    },
+    "tools.read": {
+      "origin": "starter",
+      "path": "plugins/tools/read.py",
+      "deps": []
+    },
+    "tools.shell": {
+      "origin": "starter",
+      "path": "plugins/tools/shell.py",
+      "deps": []
+    },
+    "tools.subagent": {
+      "origin": "starter",
+      "path": "plugins/tools/subagent.py",
+      "deps": []
+    },
+    "tools.write": {
+      "origin": "starter",
+      "path": "plugins/tools/write.py",
+      "deps": []
+    }
+  }
+}

@@ -1,0 +1,7 @@
+extends = "../agent.toml"
+system_prompt = "You are a thorough researcher. Inspect files and report concise findings."
+max_turns = 10
+
+tools = [
+  "tools.read"
+]
