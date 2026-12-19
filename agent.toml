@@ -1,0 +1,29 @@
+system_prompt = "@./prompts/default.md"
+max_turns = 25
+
+tools = [
+  "tools.read",
+  "tools.write",
+  "tools.edit",
+  { use = "tools.shell", timeout = 30 },
+  { use = "tools.subagent", max_depth = 2, profiles = { researcher = "./agents/researcher.toml", quick = { tools = ["tools.read"], max_turns = 5 } } }
+]
+
+hooks = [
+  { use = "hooks.logger", level = "info" }
+]
+
+extensions = [
+  { use = "extensions.skills", dir = "./skills" },
+  # { use = "extensions.mcp", command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."] },
+]
+
+[provider]
+use = "providers.openai_compat"   # or "providers.anthropic" / "providers.google"
+model = "gpt-5"
+base_url = "https://api.openai.com/v1"
+api_key = "${OPENAI_API_KEY}"
+
+[store]
+use = "stores.jsonl"
+path = "./sessions"
