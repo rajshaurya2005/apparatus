@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import secrets
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from harness.loader import load_config, resolve_plugin
+from harness.loader import load_config, resolve_plugin, resolve_store_spec
 from harness.schema import FunctionTool, validate_args
 from harness.types import (
     Deny,
     Event,
+    Media,
     Message,
     Response,
     RunContext,
@@ -28,10 +31,9 @@ from harness.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator
 
     from harness.protocols import Extension, Hook, Provider, Store, Tool
-    from harness.types import Media
 
 
 def _utc_now() -> str:
@@ -65,6 +67,29 @@ def _drain_emitted(queue: list[Event]) -> list[Event]:
     events = list(queue)
     queue.clear()
     return events
+
+
+def _normalize_tool_output(raw: Any) -> list[Text | Media]:
+    if isinstance(raw, str):
+        return [Text(raw)]
+    if (
+        isinstance(raw, Sequence)
+        and not isinstance(raw, (bytes, bytearray))
+        and all(isinstance(item, (Text, Media)) for item in raw)
+    ):
+        return list(raw)
+    raise TypeError(
+        f"Tool must return str or Sequence[Text | Media], got {type(raw).__name__}"
+    )
+
+
+async def _aclose_if_supported(stream: Any) -> None:
+    aclose = getattr(stream, "aclose", None)
+    if not callable(aclose):
+        return
+    res = aclose()
+    if inspect.isawaitable(res):
+        await res
 
 
 class _MemoryStore:
@@ -200,7 +225,8 @@ class Harness:
         provider = resolve_plugin(cfg["provider"], base_dir, plugins_dir)
         resolved_store = store
         if resolved_store is None and cfg.get("store") is not None:
-            resolved_store = resolve_plugin(cfg["store"], base_dir, plugins_dir)
+            store_spec = resolve_store_spec(cfg["store"], base_dir)
+            resolved_store = resolve_plugin(store_spec, base_dir, plugins_dir)
 
         resolved_workspace = workspace
         if resolved_workspace is None:
@@ -346,9 +372,7 @@ class Harness:
                     if inspect.iscoroutinefunction(run_fn)
                     else await asyncio.to_thread(run_fn, **validated)
                 )
-            content: list[Text | Media] = (
-                [Text(raw)] if isinstance(raw, str) else list(raw)
-            )
+            content = _normalize_tool_output(raw)
         except Exception as exc:
             return ToolResult(call.id, [Text(f"Error: {exc}")], is_error=True)
 
@@ -424,6 +448,25 @@ class Harness:
         await self.store.record(ctx.session_id, err_event)
         return err_event
 
+    async def _iter_provider(
+        self,
+        messages: list[Message],
+        ctx: RunContext,
+        holder: list[Response],
+    ) -> AsyncGenerator[Event, None]:
+        schemas = [t.schema for t in self._tools.values()]
+        stream = self.provider.stream(messages, schemas)
+        try:
+            async for item in stream:
+                if isinstance(item, Response):
+                    holder.append(item)
+                    continue
+                if ctx.cancel.is_set():
+                    return
+                yield item
+        finally:
+            await _aclose_if_supported(stream)
+
     async def _stream_model(
         self,
         messages: list[Message],
@@ -431,15 +474,12 @@ class Harness:
         ctx: RunContext,
         holder: list[Response],
     ) -> AsyncIterator[Event]:
-        schemas = [t.schema for t in self._tools.values()]
         try:
-            async for item in self.provider.stream(messages, schemas):
-                if isinstance(item, Response):
-                    holder.append(item)
-                    continue
-                if ctx.cancel.is_set():
-                    return
-                yield item
+            async with contextlib.aclosing(
+                self._iter_provider(messages, ctx, holder)
+            ) as events:
+                async for event in events:
+                    yield event
         except Exception as exc:
             yield await self._emit_error(turn, str(exc), ctx)
             raise
@@ -585,22 +625,24 @@ class Harness:
         *,
         auto_started: bool,
     ) -> Event:
-        await self.store.save(ctx.session_id, ctx.history)
-        end_event = Event(
-            "run_end",
-            {
-                "session_id": ctx.session_id,
-                "history": ctx.history,
-                "stop_reason": state["stop_reason"],
-                "usage": Usage(state["in_tokens"], state["out_tokens"]),
-                "turns": state["turns"],
-            },
-        )
-        await self._dispatch_observe(end_event, ctx)
-        await self.store.record(ctx.session_id, end_event)
-        if auto_started:
-            await self.close()
-        return end_event
+        try:
+            await self.store.save(ctx.session_id, ctx.history)
+            end_event = Event(
+                "run_end",
+                {
+                    "session_id": ctx.session_id,
+                    "history": ctx.history,
+                    "stop_reason": state["stop_reason"],
+                    "usage": Usage(state["in_tokens"], state["out_tokens"]),
+                    "turns": state["turns"],
+                },
+            )
+            await self._dispatch_observe(end_event, ctx)
+            await self.store.record(ctx.session_id, end_event)
+            return end_event
+        finally:
+            if auto_started:
+                await self.close()
 
     async def _run_turns(
         self,

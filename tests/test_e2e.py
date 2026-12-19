@@ -158,6 +158,11 @@ def _build_wheel(out_dir: Path) -> Path:
         src_copy / "harness",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
+    shutil.copytree(
+        REPO_ROOT / "plugins",
+        src_copy / "plugins",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
     wheel_dir = out_dir / "dist"
     wheel_dir.mkdir()
 

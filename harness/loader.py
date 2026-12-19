@@ -57,19 +57,54 @@ def _lookup_env(match: re.Match[str]) -> str:
     return value
 
 
-def _expand_env_vars(value: Any) -> Any:
+def expand_env_vars(value: Any) -> Any:
+    """Recursively expand strict ${ENV} placeholders while preserving @file text."""
     if isinstance(value, _AtFileText):
         return value.text
     if isinstance(value, str):
         return _ENV_PATTERN.sub(_lookup_env, value)
     if isinstance(value, dict):
-        return {k: _expand_env_vars(v) for k, v in value.items()}
+        return {k: expand_env_vars(v) for k, v in value.items()}
     if isinstance(value, list):
-        return [_expand_env_vars(item) for item in value]
+        return [expand_env_vars(item) for item in value]
     return value
 
 
-def _load_toml_tree(path: Path, seen: frozenset[Path]) -> dict[str, Any]:
+def _resolve_relative_path(value: Any, base_dir: Path) -> Any:
+    if isinstance(value, str) and value and "${" not in value:
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            return str((base_dir / candidate).resolve())
+    return value
+
+
+def resolve_store_spec(spec: Any, base_dir: Path) -> Any:
+    """Resolve a relative [store] path against base_dir."""
+    if not isinstance(spec, dict):
+        return spec
+    raw_path = spec.get("path")
+    if isinstance(raw_path, str) and raw_path and not Path(raw_path).is_absolute():
+        return {**spec, "path": str((base_dir / raw_path).resolve())}
+    return spec
+
+
+def _resolve_declared_paths(data: dict[str, Any], file_dir: Path) -> None:
+    for key in ("plugins_dir", "workspace"):
+        if key in data:
+            data[key] = _resolve_relative_path(data[key], file_dir)
+    store = data.get("store")
+    if isinstance(store, dict) and "path" in store:
+        resolved_path = _resolve_relative_path(store["path"], file_dir)
+        if resolved_path != store["path"]:
+            data["store"] = {**store, "path": resolved_path}
+
+
+def _load_toml_tree(
+    path: Path,
+    seen: frozenset[Path],
+    *,
+    expand_at_files: bool,
+) -> dict[str, Any]:
     resolved = path.resolve()
     if resolved in seen:
         raise ValueError(f"Config extends cycle detected: {resolved}")
@@ -77,19 +112,32 @@ def _load_toml_tree(path: Path, seen: frozenset[Path]) -> dict[str, Any]:
     raw_text = resolved.read_text(encoding="utf-8")
     parsed = tomllib.loads(raw_text)
     extends = parsed.pop("extends", None)
-    data = _expand_at_files(parsed, resolved.parent)
+    data = _expand_at_files(parsed, resolved.parent) if expand_at_files else parsed
+    _resolve_declared_paths(data, resolved.parent)
 
     if extends is None:
         return data
     if not isinstance(extends, str):
         raise ValueError(f"Config 'extends' must be a string path in {resolved}")
 
-    parent = _load_toml_tree(resolved.parent / extends, seen | {resolved})
+    parent = _load_toml_tree(
+        resolved.parent / extends,
+        seen | {resolved},
+        expand_at_files=expand_at_files,
+    )
     return deep_merge(parent, data)
 
 
-def _find_plugins_dir(start_dir: Path) -> Path | None:
-    for directory in (start_dir, *start_dir.parents):
+def load_toml_tree(path: Path, *, expand_at_files: bool = True) -> dict[str, Any]:
+    """Load a TOML file and recursively merge any extends parents."""
+    return _load_toml_tree(path, frozenset(), expand_at_files=expand_at_files)
+
+
+def find_plugins_dir(base_dir: Path, explicit: Any = None) -> Path | None:
+    """Resolve an explicit plugins_dir or walk upward from base_dir to find plugins/."""
+    if isinstance(explicit, str) and explicit:
+        return (base_dir / explicit).resolve()
+    for directory in (base_dir, *base_dir.parents):
         candidate = directory / "plugins"
         if candidate.is_dir():
             return candidate
@@ -99,18 +147,12 @@ def _find_plugins_dir(start_dir: Path) -> Path | None:
 def load_config(path: str | Path) -> dict[str, Any]:
     """Load TOML config with extends inheritance, @file loading, and strict ${ENV}."""
     resolved = Path(path).resolve()
-    merged = _load_toml_tree(resolved, frozenset())
-    config: dict[str, Any] = _expand_env_vars(merged)
+    merged = load_toml_tree(resolved, expand_at_files=True)
+    config: dict[str, Any] = expand_env_vars(merged)
 
     base_dir = resolved.parent
-    explicit = config.get("plugins_dir")
-    plugins_dir = (
-        (base_dir / explicit).resolve()
-        if isinstance(explicit, str) and explicit
-        else _find_plugins_dir(base_dir)
-    )
     config["_base_dir"] = base_dir
-    config["_plugins_dir"] = plugins_dir
+    config["_plugins_dir"] = find_plugins_dir(base_dir, config.get("plugins_dir"))
     return config
 
 

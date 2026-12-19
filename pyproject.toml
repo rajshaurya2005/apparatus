@@ -42,11 +42,11 @@ select = [
     "B",
     "SIM",
     "RET",
-    "C901",
-    "PLR0911",
-    "PLR0912",
-    "PLR0915",
-    "PLR1702",
+    "complex-structure",
+    "too-many-return-statements",
+    "too-many-branches",
+    "too-many-statements",
+    "too-many-nested-blocks",
     "ERA",
     "TC",
     "RUF",
@@ -67,7 +67,6 @@ runtime-evaluated-decorators = ["harness.schema.tool", "harness.tool"]
 [tool.ruff.lint.per-file-ignores]
 "plugins/tools/*.py" = ["TC"]
 "harness/_templates/plugins/tools/*.py" = ["TC"]
-"pyproject.toml" = ["RUF"]
 
 [tool.pyright]
 typeCheckingMode = "standard"

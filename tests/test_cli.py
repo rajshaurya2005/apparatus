@@ -26,7 +26,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from harness.protocols import ToolSchema
-from harness.types import Event, Message, Response, Text, Usage
+from harness.types import Event, Message, Response, Usage
 
 
 class Plugin:
@@ -630,6 +630,104 @@ class TestPluginLifecycleCLI(unittest.TestCase):
             self.assertTrue(
                 lock["plugins"]["tools.git_tool"]["origin"].startswith("git@")
             )
+
+    def test_plugin_rm_consumes_provider_subtables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            _run_cli(["init", str(ws)])
+            cfg = ws / "agent.toml"
+            cfg.write_text(
+                "max_turns = 5\n\n"
+                "[provider]\n"
+                'use = "providers.openai_compat"\n'
+                'model = "gpt-5"\n\n'
+                "[provider.extra_headers]\n"
+                'X-Test = "1"\n\n'
+                "[store]\n"
+                'use = "stores.jsonl"\n',
+                encoding="utf-8",
+            )
+            rc, _, err = _run_cli(
+                ["plugin", "rm", "providers.openai_compat", "--force", "-w", str(ws)]
+            )
+            self.assertEqual(rc, 0, err)
+            parsed = tomllib.loads(cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("provider", parsed)
+            self.assertEqual(parsed["store"]["use"], "stores.jsonl")
+
+    def test_prune_rejects_escape_path_and_git_rejects_leading_dash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            _run_cli(["init", str(ws)])
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("keep", encoding="utf-8")
+
+            lock_path = ws / "plugins.lock.json"
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            lock["plugins"]["tools.evil"] = {
+                "origin": "custom",
+                "path": "../outside.txt",
+                "deps": [],
+            }
+            lock_path.write_text(json.dumps(lock), encoding="utf-8")
+
+            rc_prune, _, err_prune = _run_cli(["plugin", "prune", "-w", str(ws)])
+            self.assertEqual(rc_prune, 1)
+            self.assertIn("outside plugins/", err_prune)
+            self.assertTrue(outside.is_file())
+
+            rc_dash, _, err_dash = _run_cli(
+                ["plugin", "add", "-w", str(ws), "--", "--upload-pack=evil.git"]
+            )
+            self.assertEqual(rc_dash, 1)
+            self.assertIn("Error:", err_dash)
+
+    def test_sessions_resolves_relative_store_path_from_other_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            other = Path(tmp) / "other"
+            other.mkdir()
+            cfg = _write_cli_workspace(ws)
+            cfg.write_text(
+                cfg.read_text(encoding="utf-8").replace(
+                    f'path = "{(ws / "sessions").as_posix()}"',
+                    'path = "./sessions"',
+                ),
+                encoding="utf-8",
+            )
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(other)
+                rc1, out1, err1 = _run_cli(["-c", str(cfg), "hello"])
+                self.assertEqual(rc1, 0, err1)
+                sid = out1.split("[session: ", 1)[1].split("]", 1)[0]
+                rc2, out2, err2 = _run_cli(["sessions", "-c", str(cfg)])
+            finally:
+                os.chdir(prev_cwd)
+
+            self.assertEqual(rc2, 0, err2)
+            self.assertIn(sid, out2)
+            self.assertTrue((ws / "sessions" / f"{sid}.jsonl").is_file())
+            self.assertFalse((other / "sessions").exists())
+
+    def test_cli_error_exits_including_import_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            cfg = _write_cli_workspace(ws)
+            rc1, _, err1 = _run_cli(["-c", str(cfg)])
+            self.assertEqual(rc1, 1)
+            self.assertIn("Prompt required", err1)
+
+            rc2, _, err2 = _run_cli(["-c", str(cfg), "-s", "a", "--resume", "b", "hi"])
+            self.assertEqual(rc2, 1)
+            self.assertIn("Cannot combine", err2)
+
+            with mock.patch(
+                "harness.cli._cmd_run", side_effect=ImportError("No module named httpx")
+            ):
+                rc3, _, err3 = _run_cli(["-c", str(cfg), "hi"])
+            self.assertEqual(rc3, 1)
+            self.assertIn("Error: No module named httpx", err3)
 
 
 if __name__ == "__main__":

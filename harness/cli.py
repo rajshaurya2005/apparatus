@@ -5,15 +5,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import os
-import re
 import signal
 import sys
-import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from harness.loader import deep_merge, resolve_plugin
+from harness.loader import (
+    expand_env_vars,
+    find_plugins_dir,
+    load_toml_tree,
+    resolve_plugin,
+    resolve_store_spec,
+)
 from harness.loop import Harness, _MemoryStore
 from harness.workspace import (
     VALID_SLOTS,
@@ -32,7 +35,6 @@ if TYPE_CHECKING:
 _SUBCOMMANDS = frozenset({"sessions", "init", "plugin"})
 _LEADING_VALUE_OPTS = frozenset({"-c", "--config", "-w", "--workspace"})
 _LEADING_PREFIXES = ("--config=", "--workspace=")
-_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 def _extract_subcommand(argv: Sequence[str]) -> tuple[str | None, list[str]]:
@@ -71,56 +73,17 @@ def _format_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _expand_store_env(value: Any) -> Any:
-    if isinstance(value, str):
-
-        def _replace(match: re.Match[str]) -> str:
-            name = match.group(1)
-            val = os.environ.get(name)
-            if val is None:
-                raise ValueError(f"Environment variable not set: {name}")
-            return val
-
-        return _ENV_PATTERN.sub(_replace, value)
-    if isinstance(value, dict):
-        return {k: _expand_store_env(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_expand_store_env(item) for item in value]
-    return value
-
-
-def _load_raw_toml_tree(path: Path, seen: frozenset[Path]) -> dict[str, Any]:
-    resolved = path.resolve()
-    if resolved in seen:
-        raise ValueError(f"Config extends cycle detected: {resolved}")
-    parsed = tomllib.loads(resolved.read_text(encoding="utf-8"))
-    extends = parsed.pop("extends", None)
-    if extends is None:
-        return parsed
-    if not isinstance(extends, str):
-        raise ValueError(f"Config 'extends' must be a string path in {resolved}")
-    parent = _load_raw_toml_tree(resolved.parent / extends, seen | {resolved})
-    return deep_merge(parent, parsed)
-
-
-def _find_plugins_dir(base_dir: Path, explicit: Any) -> Path | None:
-    if isinstance(explicit, str) and explicit:
-        return (base_dir / explicit).resolve()
-    for directory in (base_dir, *base_dir.parents):
-        candidate = directory / "plugins"
-        if candidate.is_dir():
-            return candidate
-    return None
-
-
 def _load_store(config_path: Path) -> Store:
-    cfg = _load_raw_toml_tree(config_path, frozenset())
+    cfg = load_toml_tree(config_path, expand_at_files=False)
     store_spec = cfg.get("store")
     if store_spec is None:
         return _MemoryStore()
     base_dir = config_path.resolve().parent
-    plugins_dir = _find_plugins_dir(base_dir, cfg.get("plugins_dir"))
-    expanded = _expand_store_env(store_spec)
+    explicit_plugins = (
+        expand_env_vars(cfg["plugins_dir"]) if "plugins_dir" in cfg else None
+    )
+    plugins_dir = find_plugins_dir(base_dir, explicit_plugins)
+    expanded = resolve_store_spec(expand_env_vars(store_spec), base_dir)
     return resolve_plugin(expanded, base_dir, plugins_dir)
 
 
@@ -523,6 +486,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if subcmd == "plugin":
             return _cmd_plugin(sub_argv)
         return _cmd_run(sub_argv)
-    except (ValueError, FileNotFoundError, FileExistsError, RuntimeError, OSError) as e:
+    except (
+        ValueError,
+        FileNotFoundError,
+        FileExistsError,
+        RuntimeError,
+        OSError,
+        ImportError,
+    ) as e:
         sys.stderr.write(f"Error: {e}\n")
         return 1

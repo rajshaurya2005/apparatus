@@ -69,6 +69,15 @@ class _SkillIndexHook:
         return Event("before_model", {**event.data, "messages": injected})
 
 
+def _resolve_skills_dir(raw_dir: str, harness: Any) -> Path:
+    base_dir = Path(harness.config.get("_base_dir") or harness.workspace)
+    candidate = (base_dir / raw_dir).resolve()
+    if candidate.is_dir():
+        return candidate
+    fallback = (Path(harness.workspace) / raw_dir).resolve()
+    return fallback if fallback.is_dir() else candidate
+
+
 class Plugin:
     """Discover SKILL.md playbooks, inject a compact index, and expose load_skill."""
 
@@ -78,8 +87,7 @@ class Plugin:
 
     async def setup(self, harness: Any) -> None:
         """Scan skill directory, register load_skill tool, and attach index hook."""
-        base_dir = Path(harness.config.get("_base_dir") or harness.workspace)
-        skills_dir = (base_dir / self._dir).resolve()
+        skills_dir = _resolve_skills_dir(self._dir, harness)
         self._skills.clear()
 
         if skills_dir.is_dir():

@@ -219,6 +219,28 @@ class TestLoader(unittest.TestCase):
                 {"kind": "singleton"},
             )
 
+    def test_extends_resolves_parent_relative_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            custom_plugins = root / "alt_plugins"
+            custom_plugins.mkdir()
+            (root / "agents").mkdir()
+            (root / "agent.toml").write_text(
+                'plugins_dir = "./alt_plugins"\n'
+                'workspace = "."\n'
+                "[store]\n"
+                'use = "stores.jsonl"\n'
+                'path = "./sessions"\n',
+                encoding="utf-8",
+            )
+            child = root / "agents" / "child.toml"
+            child.write_text('extends = "../agent.toml"\n', encoding="utf-8")
+
+            cfg = load_config(child)
+            self.assertEqual(cfg["_plugins_dir"], custom_plugins.resolve())
+            self.assertEqual(Path(cfg["workspace"]), root.resolve())
+            self.assertEqual(Path(cfg["store"]["path"]), (root / "sessions").resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

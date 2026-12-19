@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -77,6 +78,38 @@ class _RecordingExtension:
 
     async def teardown(self) -> None:
         self.log.append(f"teardown:{self.name}")
+
+
+class _DynamicExt:
+    def __init__(self, log: list[str], *, fail_teardown: bool = False) -> None:
+        self.log = log
+        self.fail_teardown = fail_teardown
+
+    async def setup(self, harness: Harness) -> None:
+        @tool
+        def dyn_tool() -> str:
+            return "dyn"
+
+        class _DynHook:
+            async def on(self, event: Event, ctx: RunContext) -> Event | Deny | None:
+                return None
+
+        self.log.append("setup:dyn")
+        harness.add_tool(dyn_tool)
+        harness.add_hook(_DynHook())
+
+    async def teardown(self) -> None:
+        self.log.append("teardown:dyn")
+        if self.fail_teardown:
+            raise RuntimeError("teardown failed")
+
+
+class _FailingExt:
+    async def setup(self, harness: Harness) -> None:
+        raise RuntimeError("setup failed")
+
+    async def teardown(self) -> None:
+        return None
 
 
 class TestHarnessLoop(unittest.IsolatedAsyncioTestCase):
@@ -409,37 +442,7 @@ class TestHarnessLoop(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(parts[1].is_error)
         self.assertIn("Error:", str(parts[1].content[0]))
 
-    async def test_extension_rerun_rollback_and_close_resilience(self) -> None:
-        @tool
-        def dyn_tool() -> str:
-            return "dyn"
-
-        class DynHook:
-            async def on(self, event: Event, ctx: RunContext) -> Event | Deny | None:
-                return None
-
-        class DynamicExt:
-            def __init__(self, log: list[str], *, fail_teardown: bool = False) -> None:
-                self.log = log
-                self.fail_teardown = fail_teardown
-
-            async def setup(self, harness: Harness) -> None:
-                self.log.append("setup:dyn")
-                harness.add_tool(dyn_tool)
-                harness.add_hook(DynHook())
-
-            async def teardown(self) -> None:
-                self.log.append("teardown:dyn")
-                if self.fail_teardown:
-                    raise RuntimeError("teardown failed")
-
-        class FailingExt:
-            async def setup(self, harness: Harness) -> None:
-                raise RuntimeError("setup failed")
-
-            async def teardown(self) -> None:
-                return None
-
+    async def test_extension_rerun_cleans_dynamic_tools_and_hooks(self) -> None:
         log: list[str] = []
         provider = _ScriptedProvider(
             [
@@ -447,17 +450,18 @@ class TestHarnessLoop(unittest.IsolatedAsyncioTestCase):
                 [Response(Message.assistant("r2"))],
             ]
         )
-        h = Harness(provider, extensions=[DynamicExt(log)])
+        h = Harness(provider, extensions=[_DynamicExt(log)])
         self.assertEqual((await h.run("first")).text, "r1")
         self.assertEqual((await h.run("second")).text, "r2")
         self.assertEqual(
             log, ["setup:dyn", "teardown:dyn", "setup:dyn", "teardown:dyn"]
         )
 
+    async def test_extension_setup_failure_rolls_back(self) -> None:
         rollback_log: list[str] = []
         h_fail = Harness(
             _ScriptedProvider([]),
-            extensions=[DynamicExt(rollback_log), FailingExt()],
+            extensions=[_DynamicExt(rollback_log), _FailingExt()],
         )
         with self.assertRaisesRegex(RuntimeError, "setup failed"):
             await h_fail.start()
@@ -465,12 +469,13 @@ class TestHarnessLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h_fail._tools, {})
         self.assertEqual(h_fail._hooks, [])
 
+    async def test_extension_close_tears_down_all_on_error(self) -> None:
         close_log: list[str] = []
         h_close = Harness(
             _ScriptedProvider([]),
             extensions=[
                 _RecordingExtension("first", close_log),
-                DynamicExt(close_log, fail_teardown=True),
+                _DynamicExt(close_log, fail_teardown=True),
             ],
         )
         await h_close.start()
@@ -482,6 +487,145 @@ class TestHarnessLoop(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(h_close._tools, {})
         self.assertEqual(h_close._hooks, [])
+
+    async def test_provider_stream_aclose_runs_on_mid_stream_cancel(self) -> None:
+        cancel_ev = asyncio.Event()
+        closed = False
+
+        class _ClosingProvider:
+            async def stream(
+                self,
+                messages: list[Message],
+                tools: list[ToolSchema],
+            ) -> AsyncIterator[Event | Response]:
+                nonlocal closed
+                try:
+                    yield Event("text_delta", {"text": "part"})
+                    cancel_ev.set()
+                    yield Event("text_delta", {"text": "never"})
+                finally:
+                    closed = True
+
+        res = await Harness(_ClosingProvider()).run("stop", cancel=cancel_ev)
+        self.assertEqual(res.stop_reason, "cancelled")
+        self.assertTrue(closed)
+
+    async def test_plain_async_iterator_provider_without_aclose_succeeds(self) -> None:
+        class _PlainIter:
+            def __init__(self, items: list[Event | Response]) -> None:
+                self._items = iter(items)
+
+            def __aiter__(self) -> _PlainIter:
+                return self
+
+            async def __anext__(self) -> Event | Response:
+                try:
+                    return next(self._items)
+                except StopIteration:
+                    raise StopAsyncIteration from None
+
+        class _PlainProvider:
+            def stream(
+                self,
+                messages: list[Message],
+                tools: list[ToolSchema],
+            ) -> AsyncIterator[Event | Response]:
+                return _PlainIter(
+                    [
+                        Event("text_delta", {"text": "ok"}),
+                        Response(Message.assistant("ok")),
+                    ]
+                )
+
+        res = await Harness(_PlainProvider()).run("hi")
+        self.assertEqual(res.text, "ok")
+        self.assertEqual(res.stop_reason, "completed")
+
+    async def test_finalize_run_closes_extensions_when_store_save_fails(self) -> None:
+        class _FailLastSaveStore(_MemoryStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            async def save(self, session_id: str, history: list[Message]) -> None:
+                self.calls += 1
+                if self.calls == 3:
+                    raise RuntimeError("disk full")
+                await super().save(session_id, history)
+
+        log: list[str] = []
+        h = Harness(
+            _ScriptedProvider([[Response(Message.assistant("ok"))]]),
+            store=_FailLastSaveStore(),
+            extensions=[_RecordingExtension("ext", log)],
+        )
+        with self.assertRaisesRegex(RuntimeError, "disk full"):
+            await h.run("hi")
+        self.assertEqual(log, ["setup:ext", "teardown:ext"])
+
+    async def test_invalid_tool_return_types_self_heal(self) -> None:
+        @tool
+        def bad_bytes() -> Any:
+            return b"raw-bytes"
+
+        @tool
+        def bad_list() -> Any:
+            return ["not-a-text-part"]
+
+        provider = _ScriptedProvider(
+            [
+                [
+                    Response(
+                        Message(
+                            "assistant",
+                            [
+                                ToolCall("c1", "bad_bytes", {}),
+                                ToolCall("c2", "bad_list", {}),
+                            ],
+                        )
+                    )
+                ],
+                [Response(Message.assistant("recovered"))],
+            ]
+        )
+        result = await Harness(provider, tools=[bad_bytes, bad_list]).run("go")
+        self.assertEqual(result.text, "recovered")
+        parts = [p for p in result.messages[2].parts if isinstance(p, ToolResult)]
+        self.assertEqual([p.is_error for p in parts], [True, True])
+        self.assertIn("Sequence[Text | Media]", str(parts[0].content[0]))
+        self.assertIn("Sequence[Text | Media]", str(parts[1].content[0]))
+
+    async def test_from_config_resolves_relative_store_path_from_other_cwd(
+        self,
+    ) -> None:
+        repo_plugins = Path(__file__).resolve().parent.parent / "plugins"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "project"
+            other_dir = root / "other"
+            cfg_dir.mkdir()
+            other_dir.mkdir()
+            cfg_file = cfg_dir / "agent.toml"
+            cfg_file.write_text(
+                f'plugins_dir = "{repo_plugins.as_posix()}"\n'
+                "[provider]\n"
+                f'use = "{__name__}:_ScriptedProvider"\n'
+                "turns = []\n"
+                "[store]\n"
+                'use = "stores.jsonl"\n'
+                'path = "./sessions"\n',
+                encoding="utf-8",
+            )
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(other_dir)
+                h = Harness.from_config(cfg_file)
+                await h.store.save("rel-1", [Message.user("hi")])
+            finally:
+                os.chdir(prev_cwd)
+
+            self.assertTrue((cfg_dir / "sessions" / "rel-1.jsonl").is_file())
+            self.assertFalse((other_dir / "sessions").exists())
 
     async def test_early_stream_close_does_not_mark_max_turns(self) -> None:
         provider = _ScriptedProvider(

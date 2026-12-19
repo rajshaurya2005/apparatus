@@ -406,12 +406,19 @@ def _scan_table_headers(text: str) -> list[tuple[str, int]]:
 
 def _find_table_section(text: str, key: str) -> tuple[int, int] | None:
     target_re = re.compile(rf"^\[{re.escape(key)}\][ \t]*(?:#.*)?$")
+    sub_re = re.compile(
+        rf"^\[{{1,2}}[ \t]*{re.escape(key)}[ \t]*\.[^\]]+\]{{1,2}}[ \t]*(?:#.*)?$"
+    )
     headers = _scan_table_headers(text)
     for idx, (header_line, offset) in enumerate(headers):
-        if target_re.match(header_line):
-            end = headers[idx + 1][1] if idx + 1 < len(headers) else len(text)
-            line_start = text.rfind("\n", 0, offset) + 1
-            return line_start, end
+        if not target_re.match(header_line):
+            continue
+        end_idx = idx + 1
+        while end_idx < len(headers) and sub_re.match(headers[end_idx][0]):
+            end_idx += 1
+        end = headers[end_idx][1] if end_idx < len(headers) else len(text)
+        line_start = text.rfind("\n", 0, offset) + 1
+        return line_start, end
     return None
 
 
@@ -661,6 +668,8 @@ def _find_starter_template(
 
 
 def _is_git_source(src: str) -> bool:
+    if src.startswith("-"):
+        return False
     if src.startswith(_GIT_PREFIXES):
         return True
     return src.endswith(".git") and not Path(src).is_file()
@@ -727,7 +736,7 @@ def _install_git_plugin(
     with tempfile.TemporaryDirectory() as tmp:
         clone_dir = Path(tmp) / "repo"
         proc = subprocess.run(
-            ["git", "clone", "--depth", "1", src, str(clone_dir)],
+            ["git", "clone", "--depth", "1", "--", src, str(clone_dir)],
             capture_output=True,
             text=True,
             check=False,
@@ -806,6 +815,9 @@ def add_plugin(
 
     plugin_id = f"{resolved_slot}.{name}"
     deps = _read_deps(dest)
+    cfg = config_path if config_path is not None else root / "agent.toml"
+    updated = _mutate_agent_toml(cfg, resolved_slot, plugin_id, action="add")
+
     lock = _read_lock(root)
     lock[plugin_id] = {
         "origin": origin,
@@ -814,8 +826,6 @@ def add_plugin(
     }
     _write_lock(root, lock)
 
-    cfg = config_path if config_path is not None else root / "agent.toml"
-    updated = _mutate_agent_toml(cfg, resolved_slot, plugin_id, action="add")
     return AddResult(
         plugin_id=plugin_id,
         path=dest,
@@ -895,6 +905,26 @@ def remove_plugin(
     )
 
 
+def _delete_locked_path(
+    root: Path,
+    plugins_root: Path,
+    rel: Any,
+) -> tuple[str, ...]:
+    if not isinstance(rel, str) or not rel:
+        return ()
+    target = (root / rel).resolve()
+    if target == plugins_root or not target.is_relative_to(plugins_root):
+        raise ValueError(f"Refusing to delete path outside plugins/: {rel}")
+    if not target.exists():
+        return ()
+    deps = _read_deps(target)
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    return deps
+
+
 def prune_plugins(
     workspace: Path,
     *,
@@ -902,23 +932,18 @@ def prune_plugins(
 ) -> PruneResult:
     """Delete locked plugins unreferenced by agent.toml or agents/*.toml."""
     root = workspace.resolve()
+    plugins_root = (root / "plugins").resolve()
     lock = _read_lock(root)
     active_refs = _collect_active_refs(root, config_path)
     removed: list[str] = []
     removed_deps: set[str] = set()
 
-    for plugin_id in sorted(list(lock)):
+    for plugin_id in sorted(lock):
         if plugin_id in active_refs:
             continue
-        entry = lock.pop(plugin_id)
-        rel = entry.get("path")
-        target = root / rel if isinstance(rel, str) else None
-        if target is not None and target.exists():
-            removed_deps.update(_read_deps(target))
-            if target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink()
+        entry = lock[plugin_id]
+        removed_deps.update(_delete_locked_path(root, plugins_root, entry.get("path")))
+        lock.pop(plugin_id)
         if isinstance(entry.get("deps"), list):
             removed_deps.update(d for d in entry["deps"] if isinstance(d, str))
         removed.append(plugin_id)

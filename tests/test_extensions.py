@@ -240,29 +240,59 @@ def _build_fake_mcp_modules(
 
 
 class TestSkillsExtension(unittest.IsolatedAsyncioTestCase):
-    async def test_frontmatter_fallback_index_injection_and_teardown(self) -> None:
+    def _write_sample_skills(self, root: Path) -> None:
+        s1 = root / "skills" / "alpha" / "SKILL.md"
+        s1.parent.mkdir(parents=True)
+        s1.write_text(
+            "---\nname: alpha-skill\ndescription: 'Alpha helper'\n---\n\n# Alpha\n",
+            encoding="utf-8",
+        )
+        s2 = root / "skills" / "fallback-dir" / "SKILL.md"
+        s2.parent.mkdir(parents=True)
+        s2.write_text(
+            "---\ndescription: Uses dir name\n---\n\nBody text.\n",
+            encoding="utf-8",
+        )
+
+    async def test_frontmatter_index_injection_and_teardown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            s1 = root / "skills" / "alpha" / "SKILL.md"
-            s1.parent.mkdir(parents=True)
-            s1.write_text(
-                "---\nname: alpha-skill\ndescription: 'Alpha helper'\n---\n\n# Alpha\n",
-                encoding="utf-8",
-            )
-            s2 = root / "skills" / "fallback-dir" / "SKILL.md"
-            s2.parent.mkdir(parents=True)
-            s2.write_text(
-                "---\ndescription: Uses dir name\n---\n\nBody text.\n",
-                encoding="utf-8",
-            )
-
+            self._write_sample_skills(root)
             ext = resolve_plugin(
                 {"use": "extensions.skills", "dir": "./skills"},
                 _REPO_ROOT,
                 _PLUGINS_DIR,
             )
             self.assertIsInstance(ext, Extension)
+            provider = _CapturingProvider([[Response(Message.assistant("ok"))]])
+            harness = Harness(
+                provider,
+                extensions=[ext],
+                system_prompt="base prompt",
+                config={"_base_dir": root},
+            )
+            async with harness:
+                result = await harness.run("hi")
 
+            first_turn = provider.seen_messages[0]
+            self.assertEqual(first_turn[0].role, "system")
+            self.assertIn("alpha-skill: Alpha helper", first_turn[0].text)
+            self.assertIn("fallback-dir: Uses dir name", first_turn[0].text)
+            persisted = await harness.store.load(result.session_id)
+            self.assertEqual(
+                [m.text for m in persisted if m.role == "system"], ["base prompt"]
+            )
+            self.assertEqual(ext._skills, {})
+
+    async def test_load_skill_tool_returns_content_or_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_sample_skills(root)
+            ext = resolve_plugin(
+                {"use": "extensions.skills", "dir": "./skills"},
+                _REPO_ROOT,
+                _PLUGINS_DIR,
+            )
             provider = _CapturingProvider(
                 [
                     [
@@ -281,26 +311,9 @@ class TestSkillsExtension(unittest.IsolatedAsyncioTestCase):
                     [Response(Message.assistant("finished"))],
                 ]
             )
-            harness = Harness(
-                provider,
-                extensions=[ext],
-                system_prompt="base prompt",
-                config={"_base_dir": root},
-            )
-
+            harness = Harness(provider, extensions=[ext], config={"_base_dir": root})
             async with harness:
                 result = await harness.run("hi")
-                self.assertEqual(result.text, "finished")
-
-            first_turn = provider.seen_messages[0]
-            self.assertEqual(first_turn[0].role, "system")
-            self.assertIn("alpha-skill: Alpha helper", first_turn[0].text)
-            self.assertIn("fallback-dir: Uses dir name", first_turn[0].text)
-
-            persisted = await harness.store.load(result.session_id)
-            self.assertEqual(
-                [m.text for m in persisted if m.role == "system"], ["base prompt"]
-            )
 
             tool_msg = next(m for m in result.messages if m.role == "tool")
             res_hit, res_miss = tool_msg.parts
@@ -310,7 +323,20 @@ class TestSkillsExtension(unittest.IsolatedAsyncioTestCase):
                 res_miss.content[0].text,  # type: ignore[union-attr]
                 "Unknown skill: missing",
             )
-            self.assertEqual(ext._skills, {})
+
+    async def test_researcher_config_loads_workspace_skills_via_fallback(self) -> None:
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test"}):
+            harness = Harness.from_config(
+                _REPO_ROOT / "agents" / "researcher.toml",
+                workspace=_REPO_ROOT,
+            )
+        async with harness:
+            load_tool = harness._tools["load_skill"]
+            body = await load_tool.run(name="example-skill")
+            self.assertIn("example-skill", body)
+            self.assertTrue(
+                any(type(h).__name__ == "_SkillIndexHook" for h in harness._hooks)
+            )
 
     async def test_zero_skills_omits_hook_but_registers_load_skill(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -368,41 +394,25 @@ class TestMcpExtension(unittest.IsolatedAsyncioTestCase):
                 {"use": "extensions.mcp", "command": []}, _REPO_ROOT, _PLUGINS_DIR
             )
 
-    async def test_stdio_prefix_content_conversion_and_teardown(self) -> None:
+    async def test_stdio_prefix_and_teardown_lifecycle(self) -> None:
         lifecycle: list[str] = []
         raw_png = b"\x89PNG"
-        remote_tools = [
-            _FakeRemoteTool(
-                name="echo",
-                description="Echo text",
-                inputSchema={
-                    "type": "object",
-                    "properties": {"msg": {"type": "string"}},
-                },
-            ),
-            _FakeRemoteTool(
-                name="snap",
-                description="Return media",
-                inputSchema={"type": "object", "properties": {}},
-            ),
-        ]
-        call_results = {
-            "echo": _FakeCallResult(content=[_FakeBlock(type="text", text="hello")]),
-            "snap": _FakeCallResult(
-                content=[
-                    _FakeBlock(type="text", text="caption"),
-                    _FakeBlock(
-                        type="image",
-                        data=base64.b64encode(raw_png).decode("ascii"),
-                        mimeType="image/png",
-                    ),
-                ]
-            ),
-        }
-        fake_mods = _build_fake_mcp_modules(
-            tools=remote_tools, call_results=call_results, lifecycle=lifecycle
+        img_block = _FakeBlock(
+            "image",
+            data=base64.b64encode(raw_png).decode("ascii"),
+            mimeType="image/png",
         )
-
+        fake_mods = _build_fake_mcp_modules(
+            tools=[
+                _FakeRemoteTool("echo", "Echo", {"type": "object"}),
+                _FakeRemoteTool("snap", "Snap", {"type": "object"}),
+            ],
+            call_results={
+                "echo": _FakeCallResult([_FakeBlock("text", "hello")]),
+                "snap": _FakeCallResult([_FakeBlock("text", "caption"), img_block]),
+            },
+            lifecycle=lifecycle,
+        )
         ext = resolve_plugin(
             {
                 "use": "extensions.mcp",
@@ -419,8 +429,8 @@ class TestMcpExtension(unittest.IsolatedAsyncioTestCase):
                 [
                     Response(
                         Message(
-                            role="assistant",
-                            parts=[
+                            "assistant",
+                            [
                                 ToolCall("c1", "fs_echo", {"msg": "hi"}),
                                 ToolCall("c2", "fs_snap", {}),
                             ],
@@ -430,17 +440,14 @@ class TestMcpExtension(unittest.IsolatedAsyncioTestCase):
                 [Response(Message.assistant("done"))],
             ]
         )
-
         with patch.dict(sys.modules, fake_mods):
             async with Harness(provider, extensions=[ext]) as harness:
                 res = await harness.run("go")
-                self.assertEqual(res.text, "done")
 
         self.assertEqual(
             [s.name for s in provider.seen_tools[0]], ["fs_echo", "fs_snap"]
         )
-        tool_msg = next(m for m in res.messages if m.role == "tool")
-        r1, r2 = tool_msg.parts
+        r1, r2 = next(m for m in res.messages if m.role == "tool").parts
         assert isinstance(r1, ToolResult) and isinstance(r2, ToolResult)
         self.assertEqual(r1.content, [Text("hello")])
         self.assertEqual(r2.content, [Text("caption"), Media("image/png", raw_png)])
@@ -455,67 +462,46 @@ class TestMcpExtension(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_content_variants_mime_none_and_is_error(self) -> None:
-        raw_audio = b"RIFF"
-        raw_blob = b"\x01\x02"
-        remote_tools = [
-            _FakeRemoteTool("media", "Return rich blocks", {"type": "object"}),
-            _FakeRemoteTool("fail", "Return error", {"type": "object"}),
-        ]
-        call_results = {
-            "media": _FakeCallResult(
-                content=[
-                    _FakeBlock(
-                        type="audio",
-                        data=base64.b64encode(raw_audio).decode("ascii"),
-                        mimeType=None,
-                    ),
-                    _FakeBlock(
-                        type="resource",
-                        resource=types.SimpleNamespace(text="inline-doc"),
-                    ),
-                    _FakeBlock(
-                        type="resource",
-                        resource=types.SimpleNamespace(
-                            blob=base64.b64encode(raw_blob).decode("ascii"),
+    async def test_content_variants_and_default_mime(self) -> None:
+        raw_audio, raw_blob = b"RIFF", b"\x01\x02"
+        fake_mods = _build_fake_mcp_modules(
+            tools=[_FakeRemoteTool("media", "Rich blocks", {"type": "object"})],
+            call_results={
+                "media": _FakeCallResult(
+                    content=[
+                        _FakeBlock(
+                            "audio",
+                            data=base64.b64encode(raw_audio).decode("ascii"),
                             mimeType=None,
                         ),
-                    ),
-                    _FakeBlock(
-                        type="resource",
-                        resource=types.SimpleNamespace(
-                            blob=base64.b64encode(raw_blob).decode("ascii"),
-                            mimeType="application/pdf",
+                        _FakeBlock(
+                            "resource", resource=types.SimpleNamespace(text="inline")
                         ),
-                    ),
-                ]
-            ),
-            "fail": _FakeCallResult(
-                content=[_FakeBlock(type="text", text="bad request")],
-                isError=True,
-            ),
-        }
-        fake_mods = _build_fake_mcp_modules(
-            tools=remote_tools, call_results=call_results, lifecycle=[]
+                        _FakeBlock(
+                            "resource",
+                            resource=types.SimpleNamespace(
+                                blob=base64.b64encode(raw_blob).decode("ascii"),
+                                mimeType=None,
+                            ),
+                        ),
+                        _FakeBlock(
+                            "resource",
+                            resource=types.SimpleNamespace(
+                                blob=base64.b64encode(raw_blob).decode("ascii"),
+                                mimeType="application/pdf",
+                            ),
+                        ),
+                    ]
+                )
+            },
+            lifecycle=[],
         )
         ext = resolve_plugin(
-            {"use": "extensions.mcp", "command": ["mcp-srv"]},
-            _REPO_ROOT,
-            _PLUGINS_DIR,
+            {"use": "extensions.mcp", "command": ["mcp-srv"]}, _REPO_ROOT, _PLUGINS_DIR
         )
         provider = _CapturingProvider(
             [
-                [
-                    Response(
-                        Message(
-                            role="assistant",
-                            parts=[
-                                ToolCall("c1", "media", {}),
-                                ToolCall("c2", "fail", {}),
-                            ],
-                        )
-                    )
-                ],
+                [Response(Message("assistant", [ToolCall("c1", "media", {})]))],
                 [Response(Message.assistant("ok"))],
             ]
         )
@@ -523,18 +509,44 @@ class TestMcpExtension(unittest.IsolatedAsyncioTestCase):
             async with Harness(provider, extensions=[ext]) as harness:
                 res = await harness.run("go")
 
-        tool_msg = next(m for m in res.messages if m.role == "tool")
-        r_media, r_err = tool_msg.parts
-        assert isinstance(r_media, ToolResult) and isinstance(r_err, ToolResult)
+        r_media = next(m for m in res.messages if m.role == "tool").parts[0]
+        assert isinstance(r_media, ToolResult)
         self.assertEqual(
             r_media.content,
             [
                 Media("application/octet-stream", raw_audio),
-                Text("inline-doc"),
+                Text("inline"),
                 Media("application/octet-stream", raw_blob),
                 Media("application/pdf", raw_blob),
             ],
         )
+
+    async def test_remote_tool_is_error_propagates(self) -> None:
+        fake_mods = _build_fake_mcp_modules(
+            tools=[_FakeRemoteTool("fail", "Return error", {"type": "object"})],
+            call_results={
+                "fail": _FakeCallResult(
+                    content=[_FakeBlock(type="text", text="bad request")],
+                    isError=True,
+                )
+            },
+            lifecycle=[],
+        )
+        ext = resolve_plugin(
+            {"use": "extensions.mcp", "command": ["mcp-srv"]}, _REPO_ROOT, _PLUGINS_DIR
+        )
+        provider = _CapturingProvider(
+            [
+                [Response(Message("assistant", [ToolCall("c1", "fail", {})]))],
+                [Response(Message.assistant("ok"))],
+            ]
+        )
+        with patch.dict(sys.modules, fake_mods):
+            async with Harness(provider, extensions=[ext]) as harness:
+                res = await harness.run("go")
+
+        r_err = next(m for m in res.messages if m.role == "tool").parts[0]
+        assert isinstance(r_err, ToolResult)
         self.assertTrue(r_err.is_error)
         self.assertIn("bad request", r_err.content[0].text)  # type: ignore[union-attr]
 

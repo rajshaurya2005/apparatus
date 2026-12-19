@@ -66,7 +66,7 @@ class TestLoggerHook(unittest.IsolatedAsyncioTestCase):
                 {"use": "hooks.logger", "level": "invalid"}, _REPO_ROOT, _PLUGINS_DIR
             )
 
-    async def test_info_logs_lifecycle_and_skips_deltas(self) -> None:
+    async def test_info_logs_lifecycle_and_escalates_errors(self) -> None:
         hook = resolve_plugin(
             {"use": "hooks.logger", "level": "info"}, _REPO_ROOT, _PLUGINS_DIR
         )
@@ -76,31 +76,32 @@ class TestLoggerHook(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(
                 await hook.on(Event("run_start", {"provider": "p", "model": "m"}), ctx)
             )
-            self.assertIsNone(await hook.on(Event("text_delta", {"text": "hi"}), ctx))
-            self.assertIsNone(
-                await hook.on(Event("thinking_delta", {"text": "hmm"}), ctx)
-            )
             self.assertIsNone(
                 await hook.on(Event("error", {"turn": 1, "reason": "boom"}), ctx)
             )
 
         self.assertEqual(len(cm.output), 2)
+        self.assertIn("INFO:", cm.output[0])
         self.assertIn("run_start", cm.output[0])
         self.assertIn("ERROR:", cm.output[1])
         self.assertIn("boom", cm.output[1])
 
-    async def test_debug_level_logs_deltas(self) -> None:
+    async def test_debug_level_logs_at_debug(self) -> None:
         hook = resolve_plugin(
             {"use": "hooks.logger", "level": "debug"}, _REPO_ROOT, _PLUGINS_DIR
         )
         ctx = RunContext(session_id="log-2")
 
         with self.assertLogs("harness.hooks.logger", level="DEBUG") as cm:
-            self.assertIsNone(await hook.on(Event("text_delta", {"text": "tok"}), ctx))
+            self.assertIsNone(
+                await hook.on(
+                    Event("after_model", {"turn": 1, "duration_ms": 12.5}), ctx
+                )
+            )
 
         self.assertEqual(len(cm.output), 1)
         self.assertIn("DEBUG:", cm.output[0])
-        self.assertIn("text_delta", cm.output[0])
+        self.assertIn("after_model", cm.output[0])
 
 
 class TestJsonlStore(unittest.IsolatedAsyncioTestCase):
@@ -262,6 +263,116 @@ class TestJsonlStore(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(parent_info.usage, Usage(25, 10))
             self.assertEqual(parent_info.message_count, 5)
             self.assertEqual(parent_info.stop_reason, "completed")
+
+    async def test_record_compacts_model_and_tool_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_dir = Path(tmp) / "sessions"
+            store = self._make_store(store_dir)
+            big = Message.assistant("huge " * 200)
+            usage = Usage(12, 8)
+            await store.record(
+                "s",
+                Event(
+                    "after_model",
+                    {
+                        "turn": 1,
+                        "response": Response(big, usage, "tool_use"),
+                        "duration_ms": 42.5,
+                    },
+                ),
+            )
+            await store.record(
+                "s",
+                Event(
+                    "after_tool",
+                    {
+                        "turn": 1,
+                        "call": ToolCall("c1", "read", {"path": "a"}),
+                        "result": ToolResult("c1", [Text("big " * 200)], True),
+                        "duration_ms": 3.2,
+                    },
+                ),
+            )
+            rows = [
+                json.loads(ln)
+                for ln in (store_dir / "s.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            by_type = {r["type"]: r["data"] for r in rows}
+            self.assertEqual(
+                by_type["after_model"],
+                {
+                    "turn": 1,
+                    "usage": {"input_tokens": 12, "output_tokens": 8},
+                    "stop_reason": "tool_use",
+                    "duration_ms": 42.5,
+                },
+            )
+            self.assertEqual(
+                by_type["after_tool"],
+                {
+                    "turn": 1,
+                    "call_id": "c1",
+                    "tool": "read",
+                    "is_error": True,
+                    "duration_ms": 3.2,
+                },
+            )
+
+    async def test_record_strips_history_from_run_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_dir = Path(tmp) / "sessions"
+            store = self._make_store(store_dir)
+            usage = Usage(12, 8)
+            await store.record(
+                "s",
+                Event(
+                    "run_end",
+                    {
+                        "session_id": "s",
+                        "history": [Message.assistant("huge " * 200)],
+                        "stop_reason": "completed",
+                        "usage": usage,
+                        "turns": 1,
+                    },
+                ),
+            )
+            row = json.loads(
+                (store_dir / "s.jsonl").read_text(encoding="utf-8").strip()
+            )
+            self.assertEqual(
+                row["data"],
+                {
+                    "session_id": "s",
+                    "stop_reason": "completed",
+                    "usage": {"input_tokens": 12, "output_tokens": 8},
+                    "turns": 1,
+                },
+            )
+            info = (await store.list_sessions())[0]
+            self.assertEqual(info.stop_reason, "completed")
+
+    async def test_truncated_jsonl_resilience_and_session_id_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_dir = Path(tmp) / "sessions"
+            store = self._make_store(store_dir)
+            await store.save("partial-1", [Message.user("good")])
+            with (store_dir / "partial-1.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write('{"record": "message", "truncated\n')
+                fh.write("[1, 2, 3]\n")
+
+            loaded = await self._make_store(store_dir).load("partial-1")
+            self.assertEqual(loaded, [Message.user("good")])
+            sessions = await self._make_store(store_dir).list_sessions()
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0].message_count, 1)
+
+            for bad_id in ("", "../escape", "a/b", "a\\b", "foo..bar"):
+                with self.assertRaises(ValueError):
+                    await store.load(bad_id)
+                with self.assertRaises(ValueError):
+                    await store.save(bad_id, [Message.user("x")])
 
 
 if __name__ == "__main__":

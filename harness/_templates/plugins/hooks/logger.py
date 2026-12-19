@@ -9,7 +9,6 @@ if TYPE_CHECKING:
     from harness.types import Deny, Event, RunContext
 
 _LOG = logging.getLogger("harness.hooks.logger")
-_DELTA_EVENTS = frozenset({"text_delta", "thinking_delta"})
 
 
 def _resolve_level(level: str) -> int:
@@ -48,11 +47,6 @@ class Plugin:
 
     async def on(self, event: Event, ctx: RunContext) -> Event | Deny | None:
         """Log lifecycle events and always pass through unchanged."""
-        if event.type in _DELTA_EVENTS:
-            if self._level <= logging.DEBUG:
-                _LOG.debug("[%s] %s %s", ctx.session_id, event.type, event.data)
-            return None
-
         log_level = (
             max(self._level, logging.ERROR) if event.type == "error" else self._level
         )

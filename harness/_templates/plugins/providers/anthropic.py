@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 
     from harness.protocols import ToolSchema
 
+_FOREIGN_SIG_PREFIXES = ("b64:", "google:")
+
 
 def _media_to_block(media: Media) -> dict[str, Any]:
     block_type = "image" if media.mime_type.startswith("image/") else "document"
@@ -74,9 +76,13 @@ def _tool_result_to_block(result: ToolResult) -> dict[str, Any]:
 
 def _part_to_block(part: Part) -> dict[str, Any] | None:
     if isinstance(part, Text):
-        return {"type": "text", "text": part.text}
+        return {"type": "text", "text": part.text} if part.text else None
     if isinstance(part, Thinking):
-        if part.signature is None:
+        if (
+            not part.text
+            or part.signature is None
+            or part.signature.startswith(_FOREIGN_SIG_PREFIXES)
+        ):
             return None
         return {
             "type": "thinking",
@@ -125,7 +131,10 @@ def _to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
         cache_control = msg.meta.get("cache_control")
         if cache_control is not None:
             blocks[-1]["cache_control"] = cache_control
-        wire.append({"role": role, "content": blocks})
+        if wire and wire[-1]["role"] == role:
+            wire[-1]["content"].extend(blocks)
+        else:
+            wire.append({"role": role, "content": blocks})
     return wire
 
 

@@ -183,6 +183,52 @@ class TestFileAndShellTools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(spawned), 1)
         self.assertIsNotNone(spawned[0].returncode)
 
+    async def _wait_pid_dead(self, pid: int) -> bool:
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            await asyncio.sleep(0.02)
+        return False
+
+    async def test_shell_ctx_cancel_terminates_process_group(self) -> None:
+        shell_tool = resolve_plugin(
+            {"use": "tools.shell", "timeout": 30}, _REPO_ROOT, _PLUGINS_DIR
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            pid_file = ws / "grandchild.pid"
+            script = ws / "spawn_child.py"
+            script.write_text(
+                "import pathlib, subprocess, sys, time\n"
+                'p = subprocess.Popen([sys.executable, "-c", '
+                '"import time; time.sleep(30)"])\n'
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            ctx = RunContext(session_id="s-ctx-cancel", workspace=ws)
+            task = asyncio.create_task(
+                shell_tool.run(command=f"{sys.executable} {script}", ctx=ctx)
+            )
+            for _ in range(200):
+                if pid_file.is_file() and pid_file.read_text().strip():
+                    break
+                await asyncio.sleep(0.02)
+            self.assertTrue(pid_file.is_file())
+            grandchild_pid = int(pid_file.read_text().strip())
+
+            ctx.cancel.set()
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                await task
+
+            if os.name == "posix":
+                self.assertTrue(
+                    await self._wait_pid_dead(grandchild_pid),
+                    "Grandchild process was leaked",
+                )
+
 
 class TestSubagentTool(unittest.IsolatedAsyncioTestCase):
     def _base_config(self, base_dir: Path, store_path: Path) -> dict[str, Any]:

@@ -166,7 +166,7 @@ def _build_request(
         payload["tools"] = _to_openai_tools(tools)
     payload.update(opts)
     payload["stream"] = True
-    if payload.get("stream_options") is None:
+    if payload.get("stream_options") in (None, False):
         payload.pop("stream_options", None)
     return headers, client_kwargs, payload
 
@@ -183,12 +183,30 @@ def _parse_sse_frame(line: str) -> Any:
     return json.loads(data)
 
 
+def _resolve_tool_call_index(
+    item: dict[str, Any],
+    acc: dict[int, dict[str, str]],
+) -> int:
+    raw_idx = item.get("index")
+    if raw_idx is not None:
+        return int(raw_idx)
+    item_id = item.get("id")
+    if item_id:
+        target_id = str(item_id)
+        for existing_idx, slot in acc.items():
+            if slot["id"] == target_id:
+                return existing_idx
+        if 0 in acc and acc[0]["id"] and target_id != acc[0]["id"]:
+            return max(acc) + 1
+    return 0
+
+
 def _accumulate_tool_calls(
     deltas: list[dict[str, Any]],
     acc: dict[int, dict[str, str]],
 ) -> None:
     for item in deltas:
-        idx = int(item.get("index") or 0)
+        idx = _resolve_tool_call_index(item, acc)
         slot = acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
         if item.get("id"):
             slot["id"] = str(item["id"])
@@ -299,7 +317,9 @@ class Plugin:
             httpx.AsyncClient(**client_kwargs) as client,
             client.stream("POST", url, headers=headers, json=payload) as resp,
         ):
-            resp.raise_for_status()
+            if resp.is_error:
+                await resp.aread()
+                resp.raise_for_status()
             async for line in resp.aiter_lines():
                 frame = _parse_sse_frame(line)
                 if frame is _DONE:

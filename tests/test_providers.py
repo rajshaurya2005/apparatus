@@ -61,9 +61,20 @@ def _sse(payload: dict[str, Any]) -> str:
 
 
 class _FakeHttpxResponse:
-    def __init__(self, lines: list[str], error: Exception | None) -> None:
+    def __init__(
+        self,
+        lines: list[str],
+        error: Exception | None,
+        captured: dict[str, Any],
+    ) -> None:
         self._lines = lines
         self._error = error
+        self._captured = captured
+        self.is_error = error is not None
+
+    async def aread(self) -> bytes:
+        self._captured["aread_called"] = True
+        return b"error-body"
 
     def raise_for_status(self) -> None:
         if self._error is not None:
@@ -112,7 +123,7 @@ class _FakeHttpxClient:
         self._captured["url"] = url
         self._captured["headers"] = headers
         self._captured["payload"] = json
-        return _FakeHttpxResponse(self._lines, self._error)
+        return _FakeHttpxResponse(self._lines, self._error, self._captured)
 
 
 def _make_httpx_mock(
@@ -345,7 +356,7 @@ class TestProviderResolution(unittest.TestCase):
 
 
 class TestOpenAICompatProvider(unittest.IsolatedAsyncioTestCase):
-    async def test_sse_stream_deltas_fragmented_tool_calls_and_usage(self) -> None:
+    async def test_sse_stream_text_and_thinking_deltas_and_usage(self) -> None:
         sse_lines = [
             ": keepalive",
             "",
@@ -353,6 +364,35 @@ class TestOpenAICompatProvider(unittest.IsolatedAsyncioTestCase):
             _sse({"choices": [{"delta": {"reasoning": "Step 2."}}]}),
             _sse({"choices": [{"delta": {"content": "Hello "}}]}),
             _sse({"choices": [{"delta": {"content": "world"}}]}),
+            _sse(
+                {"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 7}}
+            ),
+            "data: [DONE]",
+            _sse({"choices": [{"delta": {"content": "ignored"}}]}),
+        ]
+        httpx_mod, _ = _make_httpx_mock(sse_lines)
+        provider = resolve_plugin("providers.openai_compat", REPO_ROOT, PLUGINS_DIR)
+
+        with mock.patch.dict(sys.modules, {"httpx": httpx_mod}):
+            events, response = await _collect(provider, [Message.user("hi")])
+
+        self.assertEqual(
+            [(e.type, e.data["text"]) for e in events],
+            [
+                ("thinking_delta", "Step 1. "),
+                ("thinking_delta", "Step 2."),
+                ("text_delta", "Hello "),
+                ("text_delta", "world"),
+            ],
+        )
+        self.assertEqual(response.usage, Usage(11, 7))
+        self.assertEqual(
+            response.message.parts,
+            [Thinking("Step 1. Step 2."), Text("Hello world")],
+        )
+
+    async def test_sse_fragmented_and_parallel_none_index_tool_calls(self) -> None:
+        sse_lines = [
             _sse(
                 {
                     "choices": [
@@ -368,7 +408,7 @@ class TestOpenAICompatProvider(unittest.IsolatedAsyncioTestCase):
                                         },
                                     },
                                     {
-                                        "index": 1,
+                                        "index": None,
                                         "id": "call_2",
                                         "function": {"name": "ping", "arguments": " "},
                                     },
@@ -400,34 +440,18 @@ class TestOpenAICompatProvider(unittest.IsolatedAsyncioTestCase):
                     ]
                 }
             ),
-            _sse(
-                {"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 7}}
-            ),
             "data: [DONE]",
-            _sse({"choices": [{"delta": {"content": "ignored"}}]}),
         ]
         httpx_mod, _ = _make_httpx_mock(sse_lines)
         provider = resolve_plugin("providers.openai_compat", REPO_ROOT, PLUGINS_DIR)
 
         with mock.patch.dict(sys.modules, {"httpx": httpx_mod}):
-            events, response = await _collect(provider, [Message.user("hi")])
+            _, response = await _collect(provider, [Message.user("hi")])
 
-        self.assertEqual(
-            [(e.type, e.data["text"]) for e in events],
-            [
-                ("thinking_delta", "Step 1. "),
-                ("thinking_delta", "Step 2."),
-                ("text_delta", "Hello "),
-                ("text_delta", "world"),
-            ],
-        )
-        self.assertEqual(response.usage, Usage(11, 7))
         self.assertEqual(response.stop_reason, "tool_calls")
         self.assertEqual(
             response.message.parts,
             [
-                Thinking("Step 1. Step 2."),
-                Text("Hello world"),
                 ToolCall("call_1", "get_weather", {"city": "NYC"}),
                 ToolCall("call_2", "ping", {}),
                 ToolCall("call_3", "noop", {}),
@@ -506,7 +530,7 @@ class TestOpenAICompatProvider(unittest.IsolatedAsyncioTestCase):
                 "timeout": 15.0,
                 "extra_headers": {"X-Custom": "1"},
                 "stream": False,
-                "stream_options": None,
+                "stream_options": False,
             },
             REPO_ROOT,
             PLUGINS_DIR,
@@ -569,6 +593,7 @@ class TestOpenAICompatProvider(unittest.IsolatedAsyncioTestCase):
             await _collect(provider, [Message.user("hi")])
 
         self.assertEqual(captured["calls"], 1)
+        self.assertTrue(captured.get("aread_called"))
 
 
 class TestAnthropicProvider(unittest.IsolatedAsyncioTestCase):
@@ -707,6 +732,13 @@ class TestAnthropicProvider(unittest.IsolatedAsyncioTestCase):
                 ],
             ),
             Message(
+                role="assistant",
+                parts=[
+                    ToolCall("toolu_0", "get_weather", {"city": "LA"}),
+                    ToolCall("toolu_1", "get_weather", {"city": "NY"}),
+                ],
+            ),
+            Message(
                 role="tool",
                 parts=[
                     ToolResult("toolu_0", [Text("boom")], is_error=True),
@@ -738,11 +770,50 @@ class TestAnthropicProvider(unittest.IsolatedAsyncioTestCase):
             {"type": "url", "url": "https://img.test/cat.jpg"},
         )
 
-        tool_msg = captured["params"]["messages"][1]
+        tool_msg = captured["params"]["messages"][2]
         self.assertEqual(tool_msg["role"], "user")
         self.assertEqual(tool_msg["content"][0]["is_error"], True)
         self.assertEqual(tool_msg["content"][0]["content"], "boom")
         self.assertEqual(tool_msg["content"][1]["content"][1]["type"], "image")
+
+    async def test_merges_consecutive_turns_skips_empty_text_and_foreign_sigs(
+        self,
+    ) -> None:
+        final = SimpleNamespace(content=[], usage=None, stop_reason="end_turn")
+        anthropic_mod, captured = _make_anthropic_mock([], final)
+        provider = resolve_plugin("providers.anthropic", REPO_ROOT, PLUGINS_DIR)
+        messages = [
+            Message(role="user", parts=[Text(""), Text("first")]),
+            Message(role="user", parts=[Text("second")]),
+            Message(
+                role="assistant",
+                parts=[
+                    Thinking("from google bytes", signature="b64:AQID"),
+                    Thinking("from google str", signature="google:g-sig"),
+                    Text(""),
+                    Text("reply"),
+                ],
+            ),
+        ]
+        with mock.patch.dict(sys.modules, {"anthropic": anthropic_mod}):
+            await _collect(provider, messages)
+
+        wire = captured["params"]["messages"]
+        self.assertEqual(len(wire), 2)
+        self.assertEqual(
+            wire[0],
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "first"},
+                    {"type": "text", "text": "second"},
+                ],
+            },
+        )
+        self.assertEqual(
+            wire[1],
+            {"role": "assistant", "content": [{"type": "text", "text": "reply"}]},
+        )
 
     async def test_fail_fast_error_without_retries(self) -> None:
         anthropic_mod, captured = _make_anthropic_mock(
@@ -760,7 +831,7 @@ class TestAnthropicProvider(unittest.IsolatedAsyncioTestCase):
 
 
 class TestGoogleProvider(unittest.IsolatedAsyncioTestCase):
-    async def test_streaming_deltas_tools_system_and_client_close(self) -> None:
+    async def test_streaming_deltas_and_response_assembly(self) -> None:
         raw_sig = b"\x01\x02\x03gemini-sig"
         chunks = [
             _google_chunk(
@@ -788,37 +859,14 @@ class TestGoogleProvider(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         modules, captured = _make_google_mock(chunks)
-        provider = resolve_plugin(
-            {
-                "use": "providers.google",
-                "model": "gemini-2.5-pro",
-                "api_key": "gem-key",
-                "temperature": 0.1,
-                "project": "demo-proj",
-            },
-            REPO_ROOT,
-            PLUGINS_DIR,
-        )
-        messages = [
-            Message(role="system", parts=[Text("Sys A")]),
-            Message(role="system", parts=[Text("Sys B")]),
-            Message.user("Weather in Tokyo?"),
-        ]
+        provider = resolve_plugin("providers.google", REPO_ROOT, PLUGINS_DIR)
 
         with mock.patch.dict(sys.modules, modules):
-            events, response = await _collect(provider, messages, [SAMPLE_TOOL])
+            events, response = await _collect(
+                provider, [Message.user("Weather in Tokyo?")], [SAMPLE_TOOL]
+            )
 
         self.assertEqual(captured["closed"], 1)
-        self.assertEqual(
-            captured["client_kwargs"],
-            {"api_key": "gem-key", "project": "demo-proj"},
-        )
-        config = captured["config"]
-        self.assertEqual(config.system_instruction, "Sys A\n\nSys B")
-        self.assertEqual(config.temperature, 0.1)
-        decl = config.tools[0].function_declarations[0]
-        self.assertEqual(decl.name, "get_weather")
-        self.assertEqual(decl.parameters, SAMPLE_TOOL.parameters)
         self.assertEqual(
             [(e.type, e.data["text"]) for e in events],
             [("thinking_delta", "Reasoning..."), ("text_delta", "Answer.")],
@@ -834,6 +882,54 @@ class TestGoogleProvider(unittest.IsolatedAsyncioTestCase):
                 ToolCall("fc_1", "get_weather", {"city": "Tokyo"}),
             ],
         )
+
+    async def test_system_tools_client_kwargs_and_default_no_retries(self) -> None:
+        modules, captured = _make_google_mock([])
+        provider = resolve_plugin(
+            {
+                "use": "providers.google",
+                "model": "gemini-2.5-pro",
+                "api_key": "gem-key",
+                "temperature": 0.1,
+                "project": "demo-proj",
+            },
+            REPO_ROOT,
+            PLUGINS_DIR,
+        )
+        messages = [
+            Message(role="system", parts=[Text("Sys A")]),
+            Message(role="system", parts=[Text("Sys B")]),
+            Message.user("hi"),
+        ]
+        with mock.patch.dict(sys.modules, modules):
+            await _collect(provider, messages, [SAMPLE_TOOL])
+
+        self.assertEqual(
+            captured["client_kwargs"],
+            {
+                "api_key": "gem-key",
+                "project": "demo-proj",
+                "http_options": {"retry_options": {"attempts": 1}},
+            },
+        )
+        config = captured["config"]
+        self.assertEqual(config.system_instruction, "Sys A\n\nSys B")
+        self.assertEqual(config.temperature, 0.1)
+        decl = config.tools[0].function_declarations[0]
+        self.assertEqual(decl.name, "get_weather")
+        self.assertEqual(decl.parameters, SAMPLE_TOOL.parameters)
+
+    async def test_custom_http_options_retry_override_preserved(self) -> None:
+        modules, captured = _make_google_mock([])
+        custom_opts = {"retry_options": {"attempts": 3}, "timeout": 10}
+        provider = resolve_plugin(
+            {"use": "providers.google", "http_options": custom_opts},
+            REPO_ROOT,
+            PLUGINS_DIR,
+        )
+        with mock.patch.dict(sys.modules, modules):
+            await _collect(provider, [Message.user("hi")])
+        self.assertEqual(captured["client_kwargs"]["http_options"], custom_opts)
 
     async def test_multi_turn_missing_function_call_id_and_incremental_names(
         self,
@@ -934,26 +1030,92 @@ class TestGoogleProvider(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(model_parts[0].kind, "function_call")
         self.assertEqual(model_parts[0].thought_signature, fc_sig)
 
-    async def test_plain_string_signature_not_corrupted_by_base64_decode(self) -> None:
-        mod, captured = _make_google_mock([])
+    async def test_thought_text_and_function_call_preserve_distinct_signatures(
+        self,
+    ) -> None:
+        thought_sig = b"\x01thought-sig"
+        fc_sig = b"\x02fc-sig"
+        chunks = [
+            _google_chunk(
+                [
+                    SimpleNamespace(
+                        thought=True,
+                        text="Checking NYC weather.",
+                        thought_signature=thought_sig,
+                    ),
+                    SimpleNamespace(
+                        thought=False,
+                        text=None,
+                        thought_signature=fc_sig,
+                        function_call=SimpleNamespace(
+                            id="fc_both", name="get_weather", args={"city": "NYC"}
+                        ),
+                    ),
+                ]
+            )
+        ]
         provider = resolve_plugin("providers.google", REPO_ROOT, PLUGINS_DIR)
+        mod1, _ = _make_google_mock(chunks)
+        with mock.patch.dict(sys.modules, mod1):
+            _, resp = await _collect(provider, [Message.user("weather")])
+
+        mod2, captured = _make_google_mock([])
+        history = [
+            Message.user("weather"),
+            resp.message,
+            Message(role="tool", parts=[ToolResult("fc_both", [Text("72F")])]),
+        ]
+        with mock.patch.dict(sys.modules, mod2):
+            await _collect(provider, history)
+
+        model_parts = captured["contents"][1].parts
+        self.assertEqual(len(model_parts), 2)
+        self.assertTrue(model_parts[0].thought)
+        self.assertEqual(model_parts[0].text, "Checking NYC weather.")
+        self.assertEqual(model_parts[0].thought_signature, thought_sig)
+        self.assertEqual(model_parts[1].kind, "function_call")
+        self.assertEqual(model_parts[1].thought_signature, fc_sig)
+
+    async def test_google_signatures_roundtrip_and_foreign_sigs_omitted(self) -> None:
+        mod1, _ = _make_google_mock(
+            [
+                _google_chunk(
+                    [
+                        SimpleNamespace(
+                            thought=True, text="Plain", thought_signature="sig1"
+                        )
+                    ]
+                )
+            ]
+        )
+        provider = resolve_plugin("providers.google", REPO_ROOT, PLUGINS_DIR)
+        with mock.patch.dict(sys.modules, mod1):
+            _, resp = await _collect(provider, [Message.user("hi")])
+
+        mod2, captured = _make_google_mock([])
         encoded_bytes = "b64:" + base64.b64encode(b"raw-sig").decode("ascii")
         messages = [
+            Message(role="user", parts=[Text(""), Text("u1")]),
+            Message(role="user", parts=[Text("u2")]),
             Message(
                 role="assistant",
                 parts=[
-                    Thinking("Plain sig", signature="sig1"),
+                    resp.message.parts[0],
                     Thinking("Bytes sig", signature=encoded_bytes),
+                    Thinking("Anthropic sig", signature="sig_anth_foreign"),
                 ],
-            )
+            ),
         ]
-
-        with mock.patch.dict(sys.modules, mod):
+        with mock.patch.dict(sys.modules, mod2):
             await _collect(provider, messages)
 
-        parts = captured["contents"][0].parts
+        contents = captured["contents"]
+        self.assertEqual(len(contents), 2)
+        self.assertEqual([p.text for p in contents[0].parts], ["u1", "u2"])
+        parts = contents[1].parts
         self.assertEqual(parts[0].thought_signature, "sig1")
         self.assertEqual(parts[1].thought_signature, b"raw-sig")
+        self.assertIsNone(parts[2].thought_signature)
 
     async def test_media_variants_and_tool_result_with_media(self) -> None:
         mod, captured = _make_google_mock([])

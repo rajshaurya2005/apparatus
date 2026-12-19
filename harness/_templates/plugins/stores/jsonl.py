@@ -14,6 +14,7 @@ from harness.types import (
     Media,
     Message,
     Part,
+    Response,
     SessionInfo,
     Text,
     Thinking,
@@ -127,8 +128,14 @@ def _iter_rows(file_path: Path) -> list[dict[str, Any]]:
     with file_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             stripped = line.strip()
-            if stripped:
-                rows.append(json.loads(stripped))
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                rows.append(parsed)
     return rows
 
 
@@ -223,6 +230,70 @@ def _summarize_session(file_path: Path) -> SessionInfo | None:
     )
 
 
+def _compact_after_model(data: dict[str, Any]) -> dict[str, Any]:
+    resp = data.get("response")
+    if isinstance(resp, Response):
+        usage: Any = resp.usage
+        stop_reason: Any = resp.stop_reason
+    elif isinstance(resp, dict):
+        usage = resp.get("usage")
+        stop_reason = resp.get("stop_reason")
+    else:
+        usage = data.get("usage")
+        stop_reason = data.get("stop_reason")
+    return {
+        "turn": data.get("turn"),
+        "usage": usage,
+        "stop_reason": stop_reason,
+        "duration_ms": data.get("duration_ms"),
+    }
+
+
+def _compact_after_tool(data: dict[str, Any]) -> dict[str, Any]:
+    call = data.get("call")
+    result = data.get("result")
+    call_id = (
+        call.id
+        if isinstance(call, ToolCall)
+        else (call.get("id") if isinstance(call, dict) else data.get("call_id"))
+    )
+    tool_name = (
+        call.name
+        if isinstance(call, ToolCall)
+        else (call.get("name") if isinstance(call, dict) else data.get("tool"))
+    )
+    is_error = (
+        result.is_error
+        if isinstance(result, ToolResult)
+        else (
+            result.get("is_error") if isinstance(result, dict) else data.get("is_error")
+        )
+    )
+    return {
+        "turn": data.get("turn"),
+        "call_id": call_id,
+        "tool": tool_name,
+        "is_error": is_error,
+        "duration_ms": data.get("duration_ms"),
+    }
+
+
+def _compact_event_data(event: Event) -> dict[str, Any]:
+    data = event.data
+    if event.type == "run_end":
+        return {
+            "session_id": data.get("session_id"),
+            "stop_reason": data.get("stop_reason"),
+            "usage": data.get("usage"),
+            "turns": data.get("turns"),
+        }
+    if event.type == "after_model":
+        return _compact_after_model(data)
+    if event.type == "after_tool":
+        return _compact_after_tool(data)
+    return data
+
+
 def _message_row(index: int, message: Message, ts: str) -> dict[str, Any]:
     return {
         "record": "message",
@@ -242,6 +313,13 @@ class Plugin:
         self._persisted: dict[str, int] = {}
 
     def _session_path(self, session_id: str) -> Path:
+        if (
+            not session_id
+            or "/" in session_id
+            or "\\" in session_id
+            or ".." in session_id
+        ):
+            raise ValueError(f"Invalid session_id: {session_id!r}")
         return self._dir / f"{session_id}.jsonl"
 
     def _append_rows(self, session_id: str, rows: list[dict[str, Any]]) -> None:
@@ -323,7 +401,7 @@ class Plugin:
                 "record": "event",
                 "ts": now,
                 "type": event.type,
-                "data": event.data,
+                "data": _compact_event_data(event),
             }
         )
         self._append_rows(session_id, rows)

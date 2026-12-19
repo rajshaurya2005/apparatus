@@ -1,6 +1,5 @@
 """Module entrypoint for `python -m harness`."""
 
-import importlib
+from harness.cli import main
 
-main = importlib.import_module("harness.cli").main
 raise SystemExit(main())

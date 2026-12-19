@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 _CLIENT_OPTION_KEYS = frozenset({"vertexai", "project", "location", "http_options"})
 _B64_SIG_PREFIX = "b64:"
+_STR_SIG_PREFIX = "google:"
+_DEFAULT_HTTP_OPTIONS: dict[str, Any] = {"retry_options": {"attempts": 1}}
 
 
 @dataclass(slots=True)
@@ -39,7 +41,7 @@ class _StreamState:
     text_chunks: list[str] = field(default_factory=list)
     thinking_chunks: list[str] = field(default_factory=list)
     thought_signature: str | None = None
-    tool_calls: list[ToolCall] = field(default_factory=list)
+    tool_calls: list[tuple[ToolCall, str | None]] = field(default_factory=list)
     usage: Usage | None = None
     stop_reason: str | None = None
 
@@ -50,7 +52,10 @@ def _encode_signature(sig: bytes | str | None) -> str | None:
     if isinstance(sig, bytes):
         encoded = base64.b64encode(sig).decode("ascii")
         return f"{_B64_SIG_PREFIX}{encoded}"
-    return str(sig)
+    text = str(sig)
+    if text.startswith((_B64_SIG_PREFIX, _STR_SIG_PREFIX)):
+        return text
+    return f"{_STR_SIG_PREFIX}{text}"
 
 
 def _decode_signature(sig: str | None) -> bytes | str | None:
@@ -58,7 +63,9 @@ def _decode_signature(sig: str | None) -> bytes | str | None:
         return None
     if sig.startswith(_B64_SIG_PREFIX):
         return base64.b64decode(sig[len(_B64_SIG_PREFIX) :])
-    return sig
+    if sig.startswith(_STR_SIG_PREFIX):
+        return sig[len(_STR_SIG_PREFIX) :]
+    return None
 
 
 def _media_to_google_part(media: Media, types: Any) -> Any:
@@ -92,6 +99,29 @@ def _tool_result_to_google_parts(
     return result_parts
 
 
+def _thinking_to_google_part(part: Thinking, types: Any) -> Any | None:
+    decoded = _decode_signature(part.signature)
+    if not part.text and decoded is None:
+        return None
+    kwargs: dict[str, Any] = {"text": part.text, "thought": True}
+    if decoded is not None:
+        kwargs["thought_signature"] = decoded
+    return types.Part(**kwargs)
+
+
+def _tool_call_to_google_part(
+    part: ToolCall,
+    call_names: dict[str, str],
+    pending_fc_sig: bytes | str | None,
+    types: Any,
+) -> Any:
+    call_names[part.id] = part.name
+    fc_part = types.Part.from_function_call(name=part.name, args=part.args)
+    if pending_fc_sig is not None:
+        fc_part.thought_signature = pending_fc_sig
+    return fc_part
+
+
 def _convert_message_parts(
     msg: Message,
     call_names: dict[str, str],
@@ -103,24 +133,23 @@ def _convert_message_parts(
 
     for part in msg.parts:
         if isinstance(part, Text):
-            wire_parts.append(types.Part.from_text(text=part.text))
+            if part.text:
+                wire_parts.append(types.Part.from_text(text=part.text))
+            continue
+        if isinstance(part, Thinking) and has_tool_call and not part.text:
+            decoded = _decode_signature(part.signature)
+            pending_fc_sig = decoded if decoded is not None else pending_fc_sig
             continue
         if isinstance(part, Thinking):
-            if has_tool_call and not part.text and part.signature is not None:
-                pending_fc_sig = _decode_signature(part.signature)
-                continue
-            kwargs: dict[str, Any] = {"text": part.text, "thought": True}
-            if part.signature is not None:
-                kwargs["thought_signature"] = _decode_signature(part.signature)
-            wire_parts.append(types.Part(**kwargs))
+            thought_part = _thinking_to_google_part(part, types)
+            if thought_part is not None:
+                wire_parts.append(thought_part)
             continue
         if isinstance(part, ToolCall):
-            call_names[part.id] = part.name
-            fc_part = types.Part.from_function_call(name=part.name, args=part.args)
-            if pending_fc_sig is not None:
-                fc_part.thought_signature = pending_fc_sig
-                pending_fc_sig = None
-            wire_parts.append(fc_part)
+            wire_parts.append(
+                _tool_call_to_google_part(part, call_names, pending_fc_sig, types)
+            )
+            pending_fc_sig = None
             continue
         if isinstance(part, ToolResult):
             wire_parts.extend(_tool_result_to_google_parts(part, call_names, types))
@@ -142,14 +171,19 @@ def _split_system_messages(messages: list[Message]) -> tuple[str | None, list[Me
 
 def _to_google_contents(messages: list[Message], types: Any) -> list[Any]:
     call_names: dict[str, str] = {}
-    contents: list[Any] = []
+    grouped: list[tuple[str, list[Any]]] = []
     for msg in messages:
         if msg.role == "system":
             continue
         role = "model" if msg.role == "assistant" else "user"
         parts = _convert_message_parts(msg, call_names, types)
-        contents.append(types.Content(role=role, parts=parts))
-    return contents
+        if not parts:
+            continue
+        if grouped and grouped[-1][0] == role:
+            grouped[-1][1].extend(parts)
+        else:
+            grouped.append((role, parts))
+    return [types.Content(role=role, parts=parts) for role, parts in grouped]
 
 
 def _to_google_tools(tools: list[ToolSchema], types: Any) -> list[Any]:
@@ -178,6 +212,16 @@ def _build_request(
     for key in _CLIENT_OPTION_KEYS:
         if key in opts:
             client_kwargs[key] = opts.pop(key)
+    if "http_options" not in client_kwargs:
+        client_kwargs["http_options"] = dict(_DEFAULT_HTTP_OPTIONS)
+    elif (
+        isinstance(client_kwargs["http_options"], dict)
+        and "retry_options" not in client_kwargs["http_options"]
+    ):
+        client_kwargs["http_options"] = {
+            **_DEFAULT_HTTP_OPTIONS,
+            **client_kwargs["http_options"],
+        }
 
     system_instruction, body_messages = _split_system_messages(messages)
     contents = _to_google_contents(body_messages, types)
@@ -194,26 +238,31 @@ def _build_request(
 
 def _apply_part(part: Any, state: _StreamState) -> Event | None:
     sig = _encode_signature(getattr(part, "thought_signature", None))
-    if sig is not None:
-        state.thought_signature = sig
 
     if getattr(part, "thought", False):
+        if sig is not None:
+            state.thought_signature = sig
         text = getattr(part, "text", None) or ""
         if not text:
             return None
         state.thinking_chunks.append(text)
         return Event("thinking_delta", {"text": text})
 
-    text = getattr(part, "text", None)
-    if text:
-        state.text_chunks.append(text)
-        return Event("text_delta", {"text": text})
-
     fc = getattr(part, "function_call", None)
     if fc is not None:
         fc_id = getattr(fc, "id", None) or f"call_{secrets.token_hex(4)}"
         args = dict(fc.args) if getattr(fc, "args", None) else {}
-        state.tool_calls.append(ToolCall(id=str(fc_id), name=str(fc.name), args=args))
+        call = ToolCall(id=str(fc_id), name=str(fc.name), args=args)
+        state.tool_calls.append((call, sig))
+        return None
+
+    if sig is not None:
+        state.thought_signature = sig
+
+    text = getattr(part, "text", None)
+    if text:
+        state.text_chunks.append(text)
+        return Event("text_delta", {"text": text})
     return None
 
 
@@ -252,7 +301,10 @@ def _build_response(state: _StreamState) -> Response:
         )
     if state.text_chunks:
         parts.append(Text("".join(state.text_chunks)))
-    parts.extend(state.tool_calls)
+    for call, fc_sig in state.tool_calls:
+        if fc_sig is not None:
+            parts.append(Thinking(text="", signature=fc_sig))
+        parts.append(call)
     return Response(
         message=Message(role="assistant", parts=parts),
         usage=state.usage,
