@@ -66,6 +66,7 @@ runtime-evaluated-decorators = ["harness.schema.tool", "harness.tool"]
 
 [tool.ruff.lint.per-file-ignores]
 "plugins/tools/*.py" = ["TC"]
+"harness/_templates/plugins/tools/*.py" = ["TC"]
 "pyproject.toml" = ["RUF"]
 
 [tool.pyright]
