@@ -1,0 +1,23 @@
+# Runtime session ledgers
+sessions/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+
+# Tooling & caches
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.coverage
+
+# Environment & secrets
+.env*
+
+# OS
+.DS_Store

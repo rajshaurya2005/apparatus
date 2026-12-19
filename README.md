@@ -1,0 +1,16 @@
+# apparatus
+
+Ultra-lightweight, general-purpose, provider-agnostic Python 3.11+ agent harness.
+
+## Design Principles
+
+- **Zero-dependency core:** Python 3.11+ stdlib only (`dependencies = []`). Core packages zero runtime plugins.
+- **Unified `plugins/` ownership:** Starter, custom, and downloaded plugins live as equal peers under `plugins/{providers,tools,hooks,stores,extensions}/`.
+- **Single-config control:** One declarative `agent.toml` wires the entire agent with explicit opt-in only.
+- **5 plugin interfaces:** `Provider`, `Tool`, `Hook`, `Store`, and `Extension`. Only `Provider` is required to run.
+- **CLI-first:** Minimal terminal interface; GUIs, TUIs, and HTTP servers consume the async event stream externally.
+- **Human- and agent-modifiable:** Small, flat modules designed to be read, swapped, or removed cleanly.
+
+## License
+
+TBD
