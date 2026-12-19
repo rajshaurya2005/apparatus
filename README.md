@@ -11,7 +11,18 @@ Ultra-lightweight, general-purpose, provider-agnostic Python 3.11+ agent harness
 - **CLI-first:** Minimal terminal interface; GUIs, TUIs, and HTTP servers consume `harness.stream()` externally.
 - **Human- and agent-modifiable:** Small, flat modules designed to be read, swapped, or removed cleanly.
 
-## Quickstart
+## Install & CLI
+
+```bash
+pip install -e ".[httpx]"   # optional extras: httpx, anthropic, google, mcp, dev
+harness init                # scaffold agent.toml, starter plugins/, and plugins.lock.json
+harness "Summarize README.md"
+harness --chat
+harness sessions
+harness plugin list
+```
+
+## Python Quickstart
 
 ```python
 from harness import Harness, tool
@@ -28,6 +39,8 @@ def add(a: int, b: int) -> str:
 ```
 
 ## Development
+
+Agent instructions: `AGENTS.md` and `.agents/skills/apparatus/SKILL.md`.
 
 ```bash
 ruff check .
