@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apparatus"
+version = "0.1.0"
+description = "Ultra-lightweight, general-purpose, provider-agnostic Python 3.11+ agent harness."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+httpx = ["httpx>=0.27"]
+anthropic = ["anthropic>=0.40"]
+google = ["google-genai>=1.0"]
+mcp = ["mcp>=1.0"]
+dev = ["ruff>=0.8", "pyright>=1.1"]
+
+[project.scripts]
+harness = "harness.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["harness*"]
+exclude = ["harness._templates*"]
+
+[tool.setuptools.package-data]
+harness = ["_templates/**/*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+
+[tool.ruff.lint]
+preview = true
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "RET",
+    "C901",
+    "PLR0911",
+    "PLR0912",
+    "PLR0915",
+    "PLR1702",
+    "ERA",
+    "TC",
+    "RUF",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-returns = 6
+max-branches = 10
+max-statements = 40
+max-nested-blocks = 3
+
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-decorators = ["harness.schema.tool", "harness.tool"]
+
+[tool.ruff.lint.per-file-ignores]
+"plugins/tools/*.py" = ["TC"]
+"pyproject.toml" = ["RUF"]
+
+[tool.pyright]
+typeCheckingMode = "standard"
+pythonVersion = "3.11"
+include = ["harness", "plugins", "tests"]
+exclude = ["harness/_templates"]
