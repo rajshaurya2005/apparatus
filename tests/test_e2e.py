@@ -153,6 +153,7 @@ def _build_wheel(out_dir: Path) -> Path:
     src_copy.mkdir()
     shutil.copy2(REPO_ROOT / "pyproject.toml", src_copy / "pyproject.toml")
     shutil.copy2(REPO_ROOT / "README.md", src_copy / "README.md")
+    shutil.copy2(REPO_ROOT / "LICENSE", src_copy / "LICENSE")
     shutil.copytree(
         REPO_ROOT / "harness",
         src_copy / "harness",

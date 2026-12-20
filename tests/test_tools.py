@@ -139,6 +139,15 @@ class TestFileAndShellTools(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("out", merged)
             self.assertIn("err", merged)
+            self.assertNotIn("exit code", merged)
+
+            fail_with_out = await shell_tool.run(
+                command="printf 'boom\\n' >&2; exit 7", ctx=ctx
+            )
+            self.assertEqual(fail_with_out, "boom\n[exit code: 7]")
+
+            fail_silent = await shell_tool.run(command="exit 3", ctx=ctx)
+            self.assertEqual(fail_silent, "[exit code: 3]")
 
         fast_timeout = resolve_plugin(
             {"use": "tools.shell", "timeout": 0.1}, _REPO_ROOT, _PLUGINS_DIR

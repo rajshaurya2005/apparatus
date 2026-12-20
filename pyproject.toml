@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,8 +7,28 @@ name = "apparatus"
 version = "0.1.0"
 description = "Ultra-lightweight, general-purpose, provider-agnostic Python 3.11+ agent harness."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [{ name = "Raj Shaurya", email = "rajshaurya.online@gmail.com" }]
+keywords = ["ai", "agents", "llm", "agent-harness", "mcp", "tool-calling"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/rajshaurya2005/apparatus"
+Issues = "https://github.com/rajshaurya2005/apparatus/issues"
+Changelog = "https://github.com/rajshaurya2005/apparatus/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 httpx = ["httpx>=0.27"]
@@ -71,5 +91,5 @@ runtime-evaluated-decorators = ["harness.schema.tool", "harness.tool"]
 [tool.pyright]
 typeCheckingMode = "standard"
 pythonVersion = "3.11"
-include = ["harness", "plugins", "tests"]
+include = ["harness", "plugins", "tests", "examples"]
 exclude = ["harness/_templates"]

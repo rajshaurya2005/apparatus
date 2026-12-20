@@ -25,6 +25,8 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class ToolSchema:
+    """JSON Schema metadata describing a callable tool."""
+
     name: str
     description: str
     parameters: dict[str, Any]
@@ -32,39 +34,67 @@ class ToolSchema:
 
 @runtime_checkable
 class Provider(Protocol):
+    """Wire-protocol adapter streaming model deltas and a final Response."""
+
     def stream(
         self,
         messages: list[Message],
         tools: list[ToolSchema],
-    ) -> AsyncIterator[Event | Response]: ...
+    ) -> AsyncIterator[Event | Response]:
+        """Stream delta events followed by a final Response."""
+        ...
 
 
 @runtime_checkable
 class Tool(Protocol):
+    """Callable capability exposed to the model with a JSON Schema."""
+
     schema: ToolSchema
 
     @property
-    def run(self) -> Callable[..., Awaitable[str | list[Text | Media]]]: ...
+    def run(self) -> Callable[..., Awaitable[str | list[Text | Media]]]:
+        """Return the async callable executing this tool."""
+        ...
 
 
 @runtime_checkable
 class Hook(Protocol):
-    async def on(self, event: Event, ctx: RunContext) -> Event | Deny | None: ...
+    """Lifecycle interceptor that observes, rewrites, or denies events."""
+
+    async def on(self, event: Event, ctx: RunContext) -> Event | Deny | None:
+        """Handle a lifecycle event, returning an updated Event, Deny, or None."""
+        ...
 
 
 @runtime_checkable
 class Store(Protocol):
-    async def load(self, session_id: str) -> list[Message]: ...
+    """Async persistence backend for session histories and event traces."""
 
-    async def save(self, session_id: str, history: list[Message]) -> None: ...
+    async def load(self, session_id: str) -> list[Message]:
+        """Load message history for session_id."""
+        ...
 
-    async def record(self, session_id: str, event: Event) -> None: ...
+    async def save(self, session_id: str, history: list[Message]) -> None:
+        """Persist message history for session_id."""
+        ...
 
-    async def list_sessions(self) -> list[SessionInfo]: ...
+    async def record(self, session_id: str, event: Event) -> None:
+        """Record a non-delta lifecycle event for session_id."""
+        ...
+
+    async def list_sessions(self) -> list[SessionInfo]:
+        """List stored sessions ordered newest-first."""
+        ...
 
 
 @runtime_checkable
 class Extension(Protocol):
-    async def setup(self, harness: Any) -> None: ...
+    """Stateful plugin that registers tools or hooks with async setup/teardown."""
 
-    async def teardown(self) -> None: ...
+    async def setup(self, harness: Any) -> None:
+        """Initialize resources and register tools or hooks on harness."""
+        ...
+
+    async def teardown(self) -> None:
+        """Release resources acquired during setup."""
+        ...

@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import importlib.metadata
 import signal
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from harness import __version__
 from harness.loader import (
     expand_env_vars,
     find_plugins_dir,
@@ -292,11 +294,24 @@ async def _execute_run(harness: Harness, args: argparse.Namespace) -> None:
             )
 
 
+def _get_version() -> str:
+    try:
+        return importlib.metadata.version("apparatus")
+    except importlib.metadata.PackageNotFoundError:
+        return __version__
+
+
 def _build_run_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="harness",
         description="Run an agent prompt, interactive chat, or workspace subcommand.",
         epilog="Subcommands: sessions | init | plugin {list,add,rm,prune}",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="store_true",
+        help="Show version and exit",
     )
     parser.add_argument("-c", "--config", default="agent.toml", help="TOML config path")
     parser.add_argument("-s", "--session", default=None, help="Explicit session ID")
@@ -316,6 +331,9 @@ def _build_run_parser() -> argparse.ArgumentParser:
 
 def _cmd_run(argv: Sequence[str]) -> int:
     args = _build_run_parser().parse_args(argv)
+    if args.version:
+        sys.stdout.write(f"apparatus {_get_version()}\n")
+        return 0
     if args.session is not None and args.resume is not None:
         raise ValueError("Cannot combine --session and --resume")
     if not args.chat and args.resume is None and args.prompt is None:

@@ -1,0 +1,26 @@
+name: Bug report
+description: Report reproducible unexpected behavior in harness core, CLI, or starter plugins.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Commands, agent.toml snippet, or Python snippet that reproduces the issue.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "apparatus 0.1.0, Python 3.12, macOS/Linux"
+    validations:
+      required: true

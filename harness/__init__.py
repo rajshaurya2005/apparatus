@@ -30,6 +30,8 @@ from harness.types import (
     Usage,
 )
 
+__version__ = "0.1.0"
+
 __all__ = [
     "Deny",
     "Event",
@@ -55,6 +57,7 @@ __all__ = [
     "ToolResult",
     "ToolSchema",
     "Usage",
+    "__version__",
     "build_tool_schema",
     "deep_merge",
     "load_config",
