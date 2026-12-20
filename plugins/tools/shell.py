@@ -100,4 +100,8 @@ class Plugin:
         proc = await asyncio.create_subprocess_shell(command, **spawn_kwargs)
         cancel = ctx.cancel if ctx is not None else None
         stdout = await _wait_output(proc, self.timeout, cancel)
-        return stdout.decode("utf-8", errors="replace")
+        output = stdout.decode("utf-8", errors="replace")
+        if proc.returncode:
+            prefix = f"{output.rstrip()}\n" if output.strip() else ""
+            return f"{prefix}[exit code: {proc.returncode}]"
+        return output

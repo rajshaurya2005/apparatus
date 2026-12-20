@@ -10,6 +10,7 @@ description: Develop, extend, test, or operate the apparatus agent harness repo 
 - `harness/_templates/`: static starter workspace files shipped as package data (never imported; zero dotfiles or `__init__.py`).
 - `plugins/{providers,tools,hooks,stores,extensions}/`: unified starter/custom/remote plugins (`<name>.py` or `<name>/__init__.py`).
 - `agent.toml`, `agents/researcher.toml`, `prompts/default.md`, `skills/example-skill/SKILL.md`, `plugins.lock.json`: workspace config, starter assets, lockfile.
+- `docs/`, `examples/`: architecture reference (`docs/index.md`) and small runnable recipes (`approval_hook.py`, `stream_server.py`, `custom_tool.py`).
 - `tests/`: `unittest` suite (`test_types_protocols`, `test_schema`, `test_loader`, `test_loop`, `test_providers`, `test_tools`, `test_hooks_and_stores`, `test_extensions`, `test_cli`, `test_e2e`).
 
 ## Invariants

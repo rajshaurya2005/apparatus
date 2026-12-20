@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a focused improvement or plugin capability.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What are you trying to build, and where does apparatus fall short?
+    validations:
+      required: true
+  - type: dropdown
+    id: layer
+    attributes:
+      label: Target layer
+      options:
+        - "Plugin (providers / tools / hooks / stores / extensions)"
+        - "Core (harness/ — note: zero-dep, 5 protocols only)"
+        - "CLI / workspace tooling"
+        - "Docs / examples"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Minimal API, config, or plugin interface sketch.
+    validations:
+      required: true

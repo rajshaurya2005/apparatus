@@ -11,6 +11,7 @@ Repo skill: `.agents/skills/apparatus/SKILL.md` (workflows for core, plugins, te
   - `loop.py` — `_MemoryStore` and `Harness` async loop (`stream`, `run`, `run_sync`).
   - `workspace.py`, `cli.py`, `_templates/` — workspace init, plugin lifecycle, CLI, static templates.
 - `plugins/{providers,tools,hooks,stores,extensions}/`: unified workspace plugin tree (single `.py` or `<name>/__init__.py`).
+- `docs/`, `examples/`: architecture reference (`docs/index.md`) and runnable recipes.
 - `tests/`: `unittest` suite mirroring `harness/` and `plugins/`.
 
 ## Architectural Invariants

@@ -729,6 +729,16 @@ class TestPluginLifecycleCLI(unittest.TestCase):
             self.assertEqual(rc3, 1)
             self.assertIn("Error: No module named httpx", err3)
 
+    def test_version_flag_outputs_package_version(self) -> None:
+        pyproject = tomllib.loads(
+            (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        expected = f"apparatus {pyproject['project']['version']}\n"
+        for flag in ("--version", "-V"):
+            rc, out, err = _run_cli([flag])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
