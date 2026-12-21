@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="apparatus logo" width="160" />
+</p>
+
 # apparatus
 
 **Ultra-lightweight, zero-dependency, provider-agnostic Python 3.11+ agent harness.**
