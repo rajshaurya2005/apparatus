@@ -122,7 +122,7 @@ Copied into your workspace `plugins/` by `harness init` — edit, fork, or delet
 
 Core stays small, readable, and general-purpose by pushing policy to plugins or external consumers:
 
-- **No retries, fallback routing, compaction, circuit breakers, or servers in core** — implement as `Provider`/`Hook` plugins or consume `harness.stream()` externally (see [`docs/roadmap.md`](docs/roadmap.md)).
+- **No retries, fallback routing, compaction, circuit breakers, or servers in core** — implement as `Provider`/`Hook` plugins or consume `harness.stream()` externally (see [`docs/index.md`](docs/index.md#what-core-leaves-out)).
 - **No sandboxing or approval gates built in:**
 
 > [!WARNING]

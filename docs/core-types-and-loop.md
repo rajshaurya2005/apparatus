@@ -2,44 +2,14 @@
 
 Lives in `harness/` with zero external dependencies and zero runtime plugins.
 
-## Core Modules (`harness/`)
+## Data Model (`harness/types.py`)
 
-| Module | Responsibility |
-| :--- | :--- |
-| `types.py` | Immutable `@dataclass(frozen=True, slots=True)` value records (`Part`s, `Usage`, `Response`, `Event`, `Deny`, `SessionInfo`, `RunResult`) and mutable `@dataclass(slots=True)` state (`Message`, `RunContext`) |
-| `protocols.py` | `ToolSchema` and 5 `@runtime_checkable` protocols: `Provider`, `Tool`, `Hook`, `Store`, `Extension` |
-| `schema.py` | `@tool` decorator, `FunctionTool`, `build_tool_schema()`, `validate_args()` |
-| `loader.py` | `deep_merge()`, `load_config()`, `resolve_plugin()` (TOML, `extends`, `@file`, `${ENV}`, synthetic namespaces) |
-| `loop.py` | `_MemoryStore` default and `Harness` lifecycle + async loop (`stream`, `run`, `run_sync`) |
-| `workspace.py` | Workspace `init` scaffolding and copy-in plugin lifecycle (`list`, `add`, `rm`, `prune`) |
-| `cli.py` | Thin CLI entrypoint (`argparse`, signals, single-shot/`--chat`/`--resume`, `sessions`, `init`, `plugin`, `--version`) |
-| `__init__.py` | Re-exports public API and `__version__` |
-| `__main__.py` | `raise SystemExit(main())` for `python -m harness` |
-
-## Data Types (`harness/types.py`)
-
-```python
-Role = Literal["system", "user", "assistant", "tool"]
-StopReason = Literal["completed", "max_turns", "cancelled", "denied"]
-Part = Text | Thinking | ToolCall | ToolResult | Media
-```
-
-- **Content blocks (`@dataclass(frozen=True, slots=True)`):**
-  - `Text(text: str)`
-  - `Thinking(text: str, signature: str | None = None)` — preserves provider reasoning signatures across turns
-  - `ToolCall(id: str, name: str, args: dict[str, Any])`
-  - `Media(mime_type: str, data: bytes | str)` — raw bytes, base64/data URI, or URL
-  - `ToolResult(tool_call_id: str, content: list[Text | Media], is_error: bool = False)`
-- **Mutable runtime state (`@dataclass(slots=True)`):**
-  - `Message(role: Role, parts: list[Part], meta: dict[str, Any] = ...)` with `Message.user(text)`, `Message.assistant(text)`, and `.text` property. `meta` carries `ts`, `turn`, `usage`, `stop_reason`, and provider hints (e.g. `cache_control`).
-  - `RunContext(session_id, turn=0, depth=0, workspace=Path.cwd(), config={}, history=[], cancel=asyncio.Event(), parent_session_id=None)` with `ctx.emit(event)`.
-- **Immutable value records (`@dataclass(frozen=True, slots=True)`):**
-  - `Usage(input_tokens=0, output_tokens=0)`
-  - `Response(message, usage=None, stop_reason=None)`
-  - `Event(type: str, data: dict[str, Any] = ...)`
-  - `Deny(reason: str)`
-  - `SessionInfo(session_id, created_at, updated_at, provider="", model="", workspace="", message_count=0, usage=Usage(), stop_reason=None, parent_session_id=None)`
-  - `RunResult(text, messages, usage=Usage(), stop_reason="completed", session_id="")`
+- **Roles & stops:** `Role = Literal["system", "user", "assistant", "tool"]`, `StopReason = Literal["completed", "max_turns", "cancelled", "denied"]`.
+- **Immutable `Part` blocks (`frozen=True, slots=True`):** `Text`, `Thinking(text, signature=None)` (preserves provider reasoning signatures across turns), `ToolCall(id, name, args)`, `Media(mime_type, data)` (bytes, base64/data URI, or URL), `ToolResult(tool_call_id, content, is_error=False)`.
+- **Mutable runtime state (`slots=True`):**
+  - `Message(role, parts, meta={})` — `Message.user()`, `Message.assistant()`, `.text`; `meta` carries `ts`, `turn`, `usage`, `stop_reason`, and provider hints (e.g. `cache_control`).
+  - `RunContext(session_id, turn, depth, workspace, config, history, cancel, parent_session_id)` — exposes `ctx.emit(event)`.
+- **Value records (`frozen=True, slots=True`):** `Usage`, `Response`, `Event`, `Deny`, `SessionInfo`, `RunResult`.
 
 ## Agent Loop (`harness/loop.py`)
 
@@ -89,34 +59,15 @@ sequenceDiagram
     H-->>Caller: Event("run_end")
 ```
 
-### Lifecycle & Registration
+## Lifecycle & Execution
 
-- `Harness.from_config(source, *, store=None, workspace=None)` resolves `[provider]`, optional `[store]`, `tools`, `hooks`, and `extensions` from a TOML path or config dict.
-- `await harness.start()` runs `ext.setup(harness)` sequentially (idempotent; rolls back already-started extensions on failure).
-- `await harness.close()` runs `ext.teardown()` in reverse order and removes extension-registered tools/hooks.
-- `async with Harness.from_config(...) as h:` keeps extensions alive across turns; single-shot `stream()` / `run()` / `run_sync()` auto-start and auto-close when not started.
-- `harness.add_tool(tool)` registers a `Tool` (raises `ValueError` on duplicate `schema.name`); `harness.add_hook(hook)` appends a `Hook`.
-- `ctx.workspace` defaults to `Path.cwd()`, overridable via `workspace` in `agent.toml` or CLI `-w`.
+- `Harness.from_config(source, *, store=None, workspace=None)` resolves `[provider]`, optional `[store]` (defaults to `_MemoryStore`), `tools`, `hooks`, and `extensions` from a TOML path or dict.
+- `start()` runs `ext.setup(harness)` sequentially (idempotent; rolls back already-started extensions on error). `close()` runs `ext.teardown()` in reverse order and removes extension-registered tools/hooks.
+- `async with Harness.from_config(...) as h:` keeps extensions alive across turns; single-shot calls auto-start and auto-close if not started.
+- `add_tool(tool)` rejects duplicate `schema.name` (`ValueError`); `add_hook(hook)` appends in registration order.
+- `stream(prompt, *, session_id=None, depth=0, parent_session_id=None, cancel=None)` is the single execution source of truth: generates `YYYYMMDD-HHMMSS-<6hex>` IDs when omitted, prepends `system_prompt` only on empty sessions, and persists after user/assistant/tool steps and in `finally`.
+- `run(...) -> RunResult` drains `stream()`; `run_sync(...)` wraps `asyncio.run(self.run(...))`.
 
-### Execution Methods
+## Signals (`harness/cli.py`)
 
-- `harness.stream(prompt, *, session_id=None, depth=0, parent_session_id=None, cancel=None) -> AsyncIterator[Event]`: single source of truth; generates `YYYYMMDD-HHMMSS-<6hex>` session IDs when omitted, prepends `system_prompt` only on empty sessions, saves after user/assistant/tool steps and in `finally`.
-- `harness.run(...) -> RunResult`: drains `stream()`, returning final assistant text, history, cumulative `Usage`, `stop_reason`, and `session_id`.
-- `harness.run_sync(...) -> RunResult`: `asyncio.run(self.run(...))`.
-
-## Minimal CLI (`harness/cli.py`)
-
-| Command / Flag | Behavior |
-| :--- | :--- |
-| `harness "prompt"` | Single-shot run; prints `[session: <id>]` when `-s` and `--resume` are omitted |
-| `harness --chat` | Multi-turn REPL (`/exit`, `/quit`, EOF) keeping the active `session_id` |
-| `-c`, `--config PATH` | TOML config path (default `agent.toml`) |
-| `-s`, `--session ID` | Explicit session ID (cannot be combined with `--resume`) |
-| `--resume [ID]` | Resume latest stored session or explicit `ID` |
-| `-w`, `--workspace PATH` | Override workspace directory |
-| `-V`, `--version` | Print `apparatus <version>` and exit |
-| `harness sessions` | List stored sessions (`session_id`, `updated_at`, `model`, `messages`, `tokens`, `stop_reason`, `parent`) |
-| `harness init [path] [--force]` | Copy starter workspace templates and write `plugins.lock.json` |
-| `harness plugin {list,add,rm,prune}` | Inspect, install, remove, or prune workspace plugins |
-
-**Signals:** During runs, `SIGINT` and `SIGTERM` call `cancel.set()` on the active `asyncio.Event` so in-flight turns exit cleanly, persist `run_end(stop_reason="cancelled")`, and tear down extensions. During idle `--chat` prompts, both signals exit cleanly with code `0`.
+During runs, `SIGINT` and `SIGTERM` trigger `cancel.set()` on the active `asyncio.Event` so in-flight turns exit cleanly, record `run_end(stop_reason="cancelled")`, and tear down extensions. During idle `--chat` prompts, both signals exit with code `0`. See [`../README.md`](../README.md#cli-reference) for CLI flags.
